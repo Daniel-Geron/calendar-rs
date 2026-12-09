@@ -1,0 +1,3 @@
+# The app is Windows-only and links against the MSVC libraries.
+[toolchain]
+channel = "stable-x86_64-pc-windows-msvc"

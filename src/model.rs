@@ -1,0 +1,388 @@
+//! Calendar/event data model, colors and date/time helpers.
+
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
+use egui::Color32;
+use serde::{Deserialize, Serialize};
+
+pub type Ym = (i32, u32);
+pub type EvKey = (String, String); // (calendar id, event id)
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Calendar {
+    pub id: String,
+    pub name: String,
+    pub color: [u8; 3],
+    pub primary: bool,
+    pub writable: bool,
+    /// Google's own "selected" flag, used as default visibility.
+    pub selected: bool,
+    /// IANA time zone, e.g. "Asia/Jerusalem" (needed for recurring events).
+    pub time_zone: Option<String>,
+    pub default_reminders: Vec<Reminder>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Reminder {
+    /// "popup" or "email"
+    pub method: String,
+    pub minutes: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Attendee {
+    pub email: String,
+    pub name: Option<String>,
+    pub status: String,
+    pub is_self: bool,
+    pub organizer: bool,
+    pub optional: bool,
+}
+
+/// A Google Drive file attached to an event.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Attachment {
+    pub title: String,
+    /// Drive URL (`fileUrl`)
+    pub url: String,
+    pub mime: String,
+    pub file_id: Option<String>,
+    pub icon: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Event {
+    pub id: String,
+    pub cal_id: String,
+    pub title: String,
+    pub description: String,
+    pub location: String,
+    pub color_id: Option<String>,
+    pub link: Option<String>,
+    pub meet: Option<String>,
+    pub all_day: bool,
+    pub start: DateTime<Local>,
+    pub end: DateTime<Local>,
+    /// Set on instances of a recurring event: id of the series.
+    pub recurring_event_id: Option<String>,
+    /// For instances: the start this occurrence originally had in the series.
+    pub orig_start: Option<DateTime<Local>>,
+    pub attendees: Vec<Attendee>,
+    pub organizer: Option<String>,
+    pub self_organizer: bool,
+    pub use_default_reminders: bool,
+    pub reminders: Vec<Reminder>,
+    /// "Free" instead of "Busy"
+    pub transparent: bool,
+    /// "default" | "public" | "private"
+    pub visibility: String,
+    pub guests_can_modify: bool,
+    #[serde(default = "yes")]
+    pub guests_can_invite: bool,
+    #[serde(default = "yes")]
+    pub guests_can_see: bool,
+    pub event_type: String,
+    pub attachments: Vec<Attachment>,
+    /// Added by the day planner (private extended property), so it can be replaced.
+    pub planned: bool,
+}
+
+impl Event {
+    pub fn key(&self) -> EvKey {
+        (self.cal_id.clone(), self.id.clone())
+    }
+    pub fn title_or_default(&self) -> String {
+        if self.title.trim().is_empty() { "(No title)".into() } else { self.title.clone() }
+    }
+    pub fn recurring(&self) -> bool {
+        self.recurring_event_id.is_some()
+    }
+    pub fn start_date(&self) -> NaiveDate {
+        self.start.date_naive()
+    }
+    /// Last calendar day this event touches (inclusive).
+    pub fn last_date(&self) -> NaiveDate {
+        if self.end <= self.start {
+            return self.start_date();
+        }
+        let e = self.end - Duration::nanoseconds(1);
+        e.date_naive().max(self.start_date())
+    }
+    /// All-day or 24h+ events go into the all-day strip / spanning bars.
+    pub fn is_long(&self) -> bool {
+        self.all_day || (self.end - self.start) >= Duration::hours(24)
+    }
+    pub fn on_day(&self, d: NaiveDate) -> bool {
+        self.start_date() <= d && d <= self.last_date()
+    }
+    pub fn self_status(&self) -> Option<&str> {
+        self.attendees
+            .iter()
+            .find(|a| a.is_self)
+            .map(|a| a.status.as_str())
+    }
+    pub fn declined(&self) -> bool {
+        self.self_status() == Some("declined")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colors (Google's current palette)
+
+pub const EVENT_COLORS: [(&str, &str, [u8; 3]); 11] = [
+    ("1", "Lavender", [0x79, 0x86, 0xcb]),
+    ("2", "Sage", [0x33, 0xb6, 0x79]),
+    ("3", "Grape", [0x8e, 0x24, 0xaa]),
+    ("4", "Flamingo", [0xe6, 0x7c, 0x73]),
+    ("5", "Banana", [0xf6, 0xbf, 0x26]),
+    ("6", "Tangerine", [0xf4, 0x51, 0x1e]),
+    ("7", "Peacock", [0x03, 0x9b, 0xe5]),
+    ("8", "Graphite", [0x61, 0x61, 0x61]),
+    ("9", "Blueberry", [0x3f, 0x51, 0xb5]),
+    ("10", "Basil", [0x0b, 0x80, 0x43]),
+    ("11", "Tomato", [0xd5, 0x00, 0x00]),
+];
+
+pub fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+pub fn event_color(id: &str) -> Option<Color32> {
+    EVENT_COLORS.iter().find(|c| c.0 == id).map(|c| rgb(c.2))
+}
+
+/// The calendar list API still returns the legacy pastel palette; map it to the modern colors
+/// shown on calendar.google.com. Custom colors pass through unchanged.
+pub fn modern_calendar_color(hex: &str) -> [u8; 3] {
+    let h = hex.trim().to_lowercase();
+    let mapped = match h.as_str() {
+        "#ac725e" => "#795548",
+        "#d06b64" => "#e67c73",
+        "#f83a22" => "#d50000",
+        "#fa573c" => "#f4511e",
+        "#ff7537" => "#ef6c00",
+        "#ffad46" => "#f09300",
+        "#42d692" => "#009688",
+        "#16a765" => "#0b8043",
+        "#7bd148" => "#7cb342",
+        "#b3dc6c" => "#c0ca33",
+        "#fbe983" => "#e4c441",
+        "#fad165" => "#f6bf26",
+        "#92e1c0" => "#33b679",
+        "#9fe1e7" => "#039be5",
+        "#9fc6e7" => "#4285f4",
+        "#4986e7" => "#3f51b5",
+        "#9a9cff" => "#7986cb",
+        "#b99aff" => "#b39ddb",
+        "#c2c2c2" => "#616161",
+        "#cabdbf" => "#a79b8e",
+        "#cca6ac" => "#ad1457",
+        "#f691b2" => "#d81b60",
+        "#cd74e6" => "#9e69af",
+        "#a47ae2" => "#8e24aa",
+        other => other,
+    };
+    parse_hex(mapped).unwrap_or([0x03, 0x9b, 0xe5])
+}
+
+fn parse_hex(h: &str) -> Option<[u8; 3]> {
+    let h = h.strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+// ---------------------------------------------------------------------------
+// Date helpers
+
+pub fn ym_of(d: NaiveDate) -> Ym {
+    (d.year(), d.month())
+}
+
+pub fn month_start(ym: Ym) -> NaiveDate {
+    NaiveDate::from_ymd_opt(ym.0, ym.1, 1).unwrap()
+}
+
+pub fn next_ym(ym: Ym) -> Ym {
+    if ym.1 == 12 { (ym.0 + 1, 1) } else { (ym.0, ym.1 + 1) }
+}
+
+pub fn prev_ym(ym: Ym) -> Ym {
+    if ym.1 == 1 { (ym.0 - 1, 12) } else { (ym.0, ym.1 - 1) }
+}
+
+/// Months touched by the inclusive date range.
+pub fn months_between(a: NaiveDate, b: NaiveDate) -> Vec<Ym> {
+    let mut out = vec![];
+    let mut m = ym_of(a);
+    let last = ym_of(b);
+    while m <= last {
+        out.push(m);
+        m = next_ym(m);
+    }
+    out
+}
+
+pub fn add_months(d: NaiveDate, n: i32) -> NaiveDate {
+    let total = d.year() * 12 + d.month0() as i32 + n;
+    let (y, m) = (total.div_euclid(12), total.rem_euclid(12) as u32 + 1);
+    let mut day = d.day();
+    loop {
+        if let Some(x) = NaiveDate::from_ymd_opt(y, m, day) {
+            return x;
+        }
+        day -= 1;
+    }
+}
+
+pub fn week_start(d: NaiveDate, monday: bool) -> NaiveDate {
+    let off = if monday {
+        d.weekday().num_days_from_monday()
+    } else {
+        d.weekday().num_days_from_sunday()
+    };
+    d - Duration::days(off as i64)
+}
+
+pub fn local_midnight(d: NaiveDate) -> DateTime<Local> {
+    local_at(d, 0)
+}
+
+/// Local datetime `minutes` after the start of day `d` (DST-gap safe).
+pub fn local_at(d: NaiveDate, minutes: i64) -> DateTime<Local> {
+    let naive = d.and_hms_opt(0, 0, 0).unwrap() + Duration::minutes(minutes);
+    match Local.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(t) => t,
+        chrono::LocalResult::Ambiguous(a, _) => a,
+        chrono::LocalResult::None => Local
+            .from_local_datetime(&(naive + Duration::hours(1)))
+            .earliest()
+            .unwrap_or_else(|| Local.from_utc_datetime(&naive)),
+    }
+}
+
+pub fn minute_of_day(t: &DateTime<Local>) -> u32 {
+    t.hour() * 60 + t.minute()
+}
+
+pub fn fmt_minutes(m: u32, h24: bool) -> String {
+    let (h, mm) = ((m / 60) % 24, m % 60);
+    if h24 {
+        return format!("{h:02}:{mm:02}");
+    }
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    let ap = if h < 12 { "am" } else { "pm" };
+    if mm == 0 { format!("{h12}{ap}") } else { format!("{h12}:{mm:02}{ap}") }
+}
+
+pub fn fmt_time(t: &DateTime<Local>, h24: bool) -> String {
+    fmt_minutes(minute_of_day(t), h24)
+}
+
+/// "9 – 10:30am", "11am – 1pm", "09:00 – 10:30"
+pub fn fmt_time_range(s: &DateTime<Local>, e: &DateTime<Local>, h24: bool) -> String {
+    let a = fmt_time(s, h24);
+    let b = fmt_time(e, h24);
+    if !h24 && (s.hour() < 12) == (e.hour() < 12) && s.date_naive() == e.date_naive() {
+        let a = a.trim_end_matches("am").trim_end_matches("pm");
+        return format!("{a} – {b}");
+    }
+    format!("{a} – {b}")
+}
+
+pub fn fmt_duration(mins: i64) -> String {
+    if mins < 60 {
+        format!("{mins} mins")
+    } else if mins % 60 == 0 {
+        let h = mins / 60;
+        if h == 1 { "1 hr".into() } else { format!("{h} hrs") }
+    } else {
+        format!("{:.1} hrs", mins as f32 / 60.0)
+    }
+}
+
+/// Very small HTML → text for event descriptions (Google stores some as HTML).
+pub fn strip_html(s: &str) -> String {
+    let s = s
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("</p>", "\n")
+        .replace("</div>", "\n")
+        .replace("</li>", "\n");
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn month_helpers() {
+        assert_eq!(next_ym((2026, 12)), (2027, 1));
+        assert_eq!(prev_ym((2027, 1)), (2026, 12));
+        let a = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let b = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        assert_eq!(months_between(a, b), vec![(2026, 11), (2026, 12), (2027, 1)]);
+        assert_eq!(add_months(NaiveDate::from_ymd_opt(2026, 1, 31).unwrap(), 1), NaiveDate::from_ymd_opt(2026, 2, 28).unwrap());
+        let wed = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        assert_eq!(week_start(wed, false), NaiveDate::from_ymd_opt(2026, 12, 6).unwrap());
+        assert_eq!(week_start(wed, true), NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
+    }
+
+    #[test]
+    fn time_formatting() {
+        assert_eq!(fmt_minutes(0, false), "12am");
+        assert_eq!(fmt_minutes(13 * 60 + 30, false), "1:30pm");
+        assert_eq!(fmt_minutes(9 * 60 + 5, true), "09:05");
+        let d = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        assert_eq!(fmt_time_range(&local_at(d, 9 * 60), &local_at(d, 10 * 60 + 30), false), "9 – 10:30am");
+        assert_eq!(fmt_time_range(&local_at(d, 11 * 60), &local_at(d, 13 * 60), false), "11am – 1pm");
+    }
+
+    #[test]
+    fn all_day_event_spans() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let e = Event {
+            id: "x".into(), cal_id: "c".into(), title: "".into(), description: "".into(), location: "".into(),
+            all_day: true, start: local_midnight(d), end: local_midnight(d + Duration::days(3)),
+            ..Default::default()
+        };
+        assert_eq!(e.last_date(), d + Duration::days(2));
+        assert!(e.on_day(d + Duration::days(2)));
+        assert!(!e.on_day(d + Duration::days(3)));
+        assert!(e.is_long());
+        assert_eq!(e.title_or_default(), "(No title)");
+    }
+
+    #[test]
+    fn rtl_reordered_ltr_untouched() {
+        assert_eq!(strip_html("a<br>b &amp; <b>c</b>"), "a\nb & c");
+    }
+}

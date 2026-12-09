@@ -1,0 +1,5 @@
+/target
+# never commit OAuth credentials or local app data
+client_secret*.json
+*.token
+.env

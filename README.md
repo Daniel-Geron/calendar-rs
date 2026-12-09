@@ -1,0 +1,203 @@
+# calendar-rs
+
+**A fast, tiny, native Windows client for Google Calendar and Google Tasks, written in Rust.**
+
+No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens instantly and idles at about **30 MB of RAM**, a small fraction of what a browser tab with the calendar uses.
+
+<p align="center">
+  <img src="docs/screenshots/week-light.png" alt="Week view in the light theme" width="49%">
+  <img src="docs/screenshots/week-dark.png" alt="Week view in the dark theme" width="49%">
+</p>
+
+- 📅 Day, 4-day, week, month, year and schedule views, with drag-and-drop to create, move and resize events
+- ✅ Google Tasks in the calendar, with times, repeats and reminders
+- 🔔 Windows notifications with Snooze and Join, even when the app is closed (the 3 MB background helper)
+- 🗓️ **Plan my days**: tell it what you want to do and it fits the sessions around your events
+- ↔️ Real right-to-left support for Hebrew and Arabic, including mixed lines
+- ⌨️ The Google Calendar keyboard shortcuts you already know
+- 🔒 Your data goes only between your PC and Google, through your own OAuth client
+
+> *Screenshots are from `gcal.exe --demo`, which uses made-up events and needs no Google account.*
+
+## Memory use
+
+| | Working set | Private |
+|---|---|---|
+| calendar-rs (release, week view) | ~30 MB | ~15 MB |
+| Same UI rendered with OpenGL (eframe/glow) | ~100 MB | ~140 MB |
+| calendar.google.com in a browser tab | several hundred MB | |
+
+*Measured on Windows 11 with an NVIDIA GPU. Most of the OpenGL figure is the graphics driver's DLLs.*
+
+## Screenshots
+
+| Event details | Month view |
+|---|---|
+| ![Event popup with Google Meet link and guests](docs/screenshots/popup.png) | ![Month view with Hebrew and English events](docs/screenshots/month.png) |
+
+**Plan my days** builds a schedule around your existing events:
+
+![Day planner](docs/screenshots/planner.png)
+
+## Features
+
+- **Day, 4 days, Week, Month, Year and Schedule** views, a mini month calendar, optional week numbers, and per-calendar show/hide (right-click a calendar for "Display this only" and its color)
+- Overlapping events laid out side by side, all-day and multi-day bars, and a red "now" line
+- **Click or drag on empty space** to create an event. **Drag an event** to move it, or drag its bottom edge to resize. All-day events and month-view chips can be dragged to other days. Times snap to 15 minutes.
+- **Undo** for deletes and moves (from the toast at the bottom left)
+- Right-click any event for Edit / Duplicate / Delete / Open in Google Calendar / color
+- Event popup: time, repeat rule, location (opens in Maps), Google Meet join button, guests and their responses, description, notifications, calendar, and **RSVP** (Yes / No / Maybe)
+- Full editor, like Google's "More options" page:
+  - date, time and all-day
+  - **repeat**: Google's presets plus custom rules (every N days, weeks, months or years; weekdays; "on day 9" or "on the second Wednesday"; ends never, on a date, or after N times)
+  - **recurring events**: choose *this event*, *this and following events*, or *all events* when saving, moving or deleting
+  - **Google Meet**: add or remove a link
+  - **notifications**: the calendar defaults, or up to 5 custom popup and email reminders
+  - **guests**: add or remove guests, mark them optional, and set permissions (modify, invite others, see guest list). Invitations and updates are emailed.
+  - busy/free, visibility (default, public or private), calendar (moving between calendars), color, location, description
+- **Search** (`/`) across all visible calendars and your tasks, two years back and ahead
+- **Go to date** (`G`, or click the month title)
+- **Create a new calendar** or **subscribe** to one by ID or email (the + next to "Other calendars")
+- Settings (`S`): notifications, weekends, declined events, week numbers, week start, 12/24h, default event duration, hour height, theme, sign out
+- Google Calendar keyboard shortcuts: `T` today, `D` `X` `W` `M` `Y` `A` views, `J`/`K` (or arrows) next/previous, `C` create, `E` edit, `Del` delete, `/` search, `G` go to date, `R` refresh, `S` settings, `L` plan my days, `?` list of shortcuts
+- **Right-to-left text** (Hebrew, Arabic), including lines that mix Hebrew with English and numbers, using the Unicode bidi algorithm
+- **Event labels** like Google Calendar's (Gym/Exercise, Work, Finance…): named colors in the right-click menu and the editor. The pencil in that menu renames, recolors, adds or removes them.
+- **Attachments**: "Add attachment" in the editor uploads a file to your Google Drive and attaches it to the event (the same way Google Calendar does). Attachments show in the event popup.
+- Background sync every 5 minutes, plus an on-disk cache so the window shows your week instantly on launch. Offline, it shows your saved events and says so once, instead of an error every sync.
+
+### Day planner
+
+**Plan my days** (under Create, or `L`) builds a schedule from what you want to do and adds it to your calendar.
+
+- **When:** a start day, how many days (1 to 62), the hours of your day, the most hours to plan per day, session length, breaks, and packed early or spread out.
+- **What:** each activity has hours, a priority from 1 to 5, a best time (morning, afternoon, evening or any) and a color. Hours are either **per day**, a **total** spread over the days, or **fill free time**, which shares whatever is left by priority (its hours, if set, cap it per day). Activity names can be Hebrew.
+- It plans around the events in your visible calendars (busy, timed and not declined) and skips time that has already passed. When there isn't room, lower priorities lose time first, and it lists what didn't fit.
+- **Generate** shows each day as a timeline. Click a session there to leave it out. **Add to calendar** creates the events in the calendar you pick, with a notification when each starts (or the calendar's defaults, or none). **Undo** in the toast removes them again and brings back anything they replaced. With **Replace what I planned before**, planning again deletes the upcoming events it added in those days instead of duplicating them. It never touches other events.
+
+Planned events carry a private `dayplanner` tag, the same one an earlier standalone planner script used, so events from either are recognized. Settings are saved in `%APPDATA%\gcal-rs\planner.json`.
+
+### Google Tasks
+
+Tasks with a date appear in a **Tasks** calendar (toggle it in the sidebar). Click one to mark it completed, edit or delete it. To create one, press **Create** and switch the editor from **Event** to **Task**: pick a date, optionally a time, a repeat rule, a list and notes.
+
+**Tasks only reach Google Tasks when their time comes.** Google Tasks normally shows a task as soon as it exists, whatever its date. Here, a task dated in the future, or a repeating task, is kept locally (`scheduled_tasks.json`) and shown in the calendar. The background helper adds it to Google Tasks at its date and time. For example, a task for Saturday Dec 12 at 15:15 appears in Google Tasks on Dec 12 at 15:15, not before. A repeating task adds each occurrence on its own day. The task popup also has **Add to Google Tasks now** and, for repeating tasks, **Skip this one**.
+
+**Drag a task** to another day, or to another time in the day and week views, like an event. Undo is in the toast. Tasks with a time also get a reminder notification at that time.
+
+For a task that is already in Google Tasks with a future date (for example one created in Google Calendar), the popup offers **Hide it until its date and time…**. That removes it from Google Tasks and schedules it again.
+
+This needs the PC on, because the helper does the adding. If the PC is off at that moment, the task is added the next time Windows starts.
+
+### Notifications, even when the app is closed
+
+`gcal.exe --background` is a separate headless mode: no window, no UI toolkit, and about **3 MB of private memory**. It:
+
+- puts a calendar icon in the tray and starts with Windows (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `gcal-rs notifications`)
+- syncs the next two days every 4 minutes, and right away when you change something in the app
+- shows a Windows notification when an event's popup reminder is due (each event's own reminders, or the calendar's defaults), with optional sound. Notifications have a **Snooze** button (5, 10, 15, 30 or 60 minutes; the default is in Settings), **Dismiss**, and **Join** for events with a Meet link. Clicking the notification opens the calendar.
+- adds scheduled tasks to Google Tasks when they come due, and tells you with a notification
+- tray menu: Open calendar, Pause for 1 hour, Sync now, Turn off notifications, Quit
+
+It is on by default after sign-in. To turn it off, uncheck **Settings → Desktop notifications** or use **Turn off notifications** in the tray menu. Either one stops the helper and removes it from startup, unless scheduled tasks are still waiting. In that case it stays running silently until they have been added. Signing out stops it. **Settings → Send a test notification** shows what a reminder looks like.
+
+## How it stays small
+
+- **UI:** [egui](https://github.com/emilk/egui), an immediate-mode GUI. It repaints only when something changes, plus once every 30 s for the clock line.
+- **Rendering:** `src/raster.rs` is a small CPU triangle rasterizer that draws egui's meshes into a plain Win32 window via [softbuffer](https://github.com/rust-windowing/softbuffer), which uses GDI. No OpenGL, Direct3D or WebView is ever loaded into the process. A full repaint takes about 6 ms at 1240×820.
+- **Fonts:** Segoe UI and Segoe Fluent Icons are read from `C:\Windows\Fonts` instead of being bundled.
+- **Networking:** [ureq](https://github.com/algesten/ureq), a blocking client with rustls. Short-lived threads do the network work and the UI thread never waits on them.
+- **Auth:** standard OAuth for desktop apps. Your default browser opens, Google redirects to `127.0.0.1:<random port>`, and PKCE protects the exchange. The refresh token is stored in **Windows Credential Manager**.
+
+## Setup (one time)
+
+Google requires every desktop app to have its own OAuth client. It's free:
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create a project.
+2. **APIs & Services → Library**: enable **Google Calendar API**, **Google Tasks API** and **Google Drive API** (Drive is only used to upload attachments; the app can see only the files it uploaded).
+3. **OAuth consent screen**: choose External and add your own Gmail address as a test user.
+   *Apps left in "Testing" get refresh tokens that expire after 7 days. Click **Publish app** to avoid signing in weekly. Google doesn't need to verify an app that only you use; you'll just see an "unverified app" warning once.*
+4. **Credentials → Create credentials → OAuth client ID → Desktop app → Download JSON**.
+5. Put the downloaded `client_secret_….json` in `%APPDATA%\gcal-rs\`. The app shows this path and has an **Open folder** button.
+
+Then click **Sign in with Google**.
+
+If you signed in before Tasks and attachments existed, the app shows a **Reconnect** banner. Click it once to grant the new permissions. If an API is still switched off in your project, the banner links to the page that turns it on.
+
+You can also set `GCAL_CLIENT_ID` and `GCAL_CLIENT_SECRET` as environment variables, or at build time to bake them into the exe.
+
+## Build
+
+Requirements: Windows 10 or 11, [Rust](https://rustup.rs) and the Visual Studio C++ build tools. `rust-toolchain.toml` selects the MSVC toolchain.
+
+```powershell
+.\build.ps1          # release build -> target\release\gcal.exe
+.\build.ps1 test     # unit tests
+```
+
+`build.ps1` is a thin wrapper around `cargo build --release`. It picks a Visual Studio install that has the x64 desktop libraries, so you don't hit `LNK1104: cannot open file 'msvcrt.lib'`.
+
+Try the UI without a Google account:
+
+```powershell
+target\release\gcal.exe --demo
+```
+
+## Files
+
+Everything the app writes is in `%APPDATA%\gcal-rs\`:
+
+- `settings.json`: view, theme, notification and calendar visibility settings
+- `notified.json`: which reminders were already shown (so a restart doesn't repeat them)
+- `scheduled_tasks.json`: tasks waiting for their date and time before they're added to Google Tasks
+- `icon.png`: the icon Windows shows on notifications
+- `cache.json`: events from about 2 months back to 3 months ahead, for instant startup (deleted on sign-out)
+- the refresh token is in Credential Manager under `gcal-rs`, not in a file
+
+Sign out from Settings (⚙). This revokes the token and clears the cache.
+
+## Code layout
+
+| File | Purpose |
+|---|---|
+| `src/main.rs` | entry point (`--background` runs the notifier), window setup, single instance |
+| `src/icon.rs` | the app/tray icon, drawn in code |
+| `src/notify.rs` | background helper: tray icon, reminders, adds scheduled tasks, autostart |
+| `src/toast.rs` | Windows notifications with Snooze / Dismiss / Join, app identity registration |
+| `src/tasks.rs` | Google Tasks model and the local schedule of not-yet-due tasks |
+| `src/taskui.rs` | tasks in the calendar, task popup and editor mode, attachments, permission banner |
+| `src/editor.rs` | the event editor (repeat, Meet, reminders, guests…) |
+| `src/recur.rs` | RRULE parsing, description and editing |
+| `src/bidi.rs` | right-to-left / mixed-direction text layout |
+| `src/backend.rs` | winit event loop + egui-winit input + softbuffer presentation |
+| `src/raster.rs` | CPU rasterizer for egui meshes |
+| `src/auth.rs` | OAuth loopback + PKCE, Credential Manager |
+| `src/api.rs` | Google Calendar v3 REST (events, search, insert, patch, move, delete, restore, calendar list), Google Tasks, Drive upload |
+| `src/app.rs` | state, sync, recurring-event scopes, undo, top bar, sidebar, popup, dialogs |
+| `src/views.rs` | day/4-day/week grid, month, year, schedule, search results, mini month |
+| `src/model.rs` | event model, colors, date helpers |
+| `src/theme.rs` | palette, fonts, egui style |
+
+Debug aid: set `GCAL_TRACE=1` to log per-frame render times to `%APPDATA%\gcal-rs\trace.log`.
+
+## Not implemented yet
+
+- Multiple Google accounts at once
+- Working location / out-of-office / focus-time event types (they are shown, but can't be created)
+- Tasks without a date (they're in Google Tasks but have no day to appear on in the calendar)
+
+## Privacy
+
+- calendar-rs has no server of its own, no analytics and no telemetry. It talks only to Google's APIs (`googleapis.com`, `oauth2.googleapis.com`), using an OAuth client that **you** create in your own Google Cloud project.
+- Your sign-in token is stored in Windows Credential Manager; cached events and settings stay in `%APPDATA%\gcal-rs\` on your PC. Signing out revokes the token and deletes the cache.
+- No OAuth client ID or secret ships with this repository or the exe. Never commit your `client_secret_….json`; `.gitignore` excludes it.
+- Drive access uses the narrow `drive.file` scope: the app can see only files it uploaded itself as attachments.
+
+## Legal
+
+calendar-rs is an independent, unofficial project. It is **not affiliated with, endorsed by, or sponsored by Google LLC**. Google, Google Calendar, Google Tasks, Google Meet and Google Drive are trademarks of Google LLC; they are used here only to describe what the app works with.
+
+The app uses only Google's official, public REST APIs with standard OAuth consent. It does not scrape web pages, bypass any access control or use private endpoints. Your use of those APIs is subject to the [Google APIs Terms of Service](https://developers.google.com/terms) and the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), as with any app you register in Google Cloud.
+
+No Google artwork, logos or fonts are included: the icon is drawn in code, and the UI font (Segoe UI) is loaded from your Windows installation. Third-party Rust crates are used under their own licenses (MIT and/or Apache-2.0 for the main dependencies; see `Cargo.lock`).
+
+The code is released under the [MIT License](LICENSE). It is provided as is, without warranty.
