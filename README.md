@@ -33,7 +33,7 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 
 | Event details | Month view |
 |---|---|
-| ![Event popup with Google Meet link and guests](docs/screenshots/popup.png) | ![Month view with Hebrew and English events](docs/screenshots/month.png) |
+| ![Event popup with Google Meet link and guests](docs/screenshots/popup.png) | ![Month view](docs/screenshots/month.png) |
 
 **Plan my days** builds a schedule around your existing events:
 

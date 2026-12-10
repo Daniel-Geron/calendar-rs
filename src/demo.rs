@@ -12,6 +12,9 @@ pub fn fill(app: &mut App) {
         Calendar { id: "holidays".into(), name: "Holidays".into(), color: [0xf4, 0x51, 0x1e], primary: false, writable: false, selected: true, ..Default::default() },
     ];
     let today = Local::now().date_naive();
+    // `GCAL_DEMO_ENGLISH=1` swaps the Hebrew samples for English ones (README screenshots).
+    let en = std::env::var_os("GCAL_DEMO_ENGLISH").is_some();
+    let t = |he: &'static str, english: &'static str| if en { english } else { he };
     let mut n = 0;
     let mut add = |cal: &str, title: &str, day: i64, start_min: i64, len_min: i64, all_day: bool, loc: &str| {
         n += 1;
@@ -78,9 +81,9 @@ pub fn fill(app: &mut App) {
     add("holidays", "Holiday", 10, 0, 1, true, "");
     add("me@example.com", "Dentist", 1, 8 * 60, 45, false, "12 Main St");
     add("me@example.com", "Pay rent", 0, 0, 1, true, "");
-    add("family", "ארוחת שישי אצל סבתא", 4, 19 * 60, 120, false, "רחוב הרצל 12, תל אביב");
-    add("me@example.com", "פגישה עם Dan בשעה 12:30", 2, 12 * 60 + 30, 60, false, "");
-    add("family", "יום הולדת לאמא 🎂", 6, 0, 1, true, "");
+    add("family", t("ארוחת שישי אצל סבתא", "Dinner at Grandma's"), 4, 19 * 60, 120, false, t("רחוב הרצל 12, תל אביב", "12 Oak Street"));
+    add("me@example.com", t("פגישה עם Dan בשעה 12:30", "Lunch with Dan"), 2, 12 * 60 + 30, 60, false, "");
+    add("family", t("יום הולדת לאמא 🎂", "Mom's birthday 🎂"), 6, 0, 1, true, "");
     // tasks: two already in Google Tasks, two waiting for their time
     use crate::tasks::{GTask, SchedTask, TaskList};
     app.task_lists = vec![TaskList { id: "l1".into(), title: "My Tasks".into() }];
@@ -97,7 +100,7 @@ pub fn fill(app: &mut App) {
         SchedTask {
             id: "s1".into(),
             list: "l1".into(),
-            title: "לקנות מתנה לדנה".into(),
+            title: t("לקנות מתנה לדנה", "Buy a gift for Dana").into(),
             date: today + Duration::days(5),
             minute: Some(15 * 60 + 15),
             ..Default::default()
@@ -112,9 +115,9 @@ pub fn fill(app: &mut App) {
             ..Default::default()
         },
     ];
-    app.gtasks.push(gt("c", "לשלם חשבון חשמל", -1, true));
+    app.gtasks.push(gt("c", t("לשלם חשבון חשמל", "Pay the electric bill"), -1, true));
     app.task_meta.insert(
-        crate::tasks::series_key("l1", "לשלם חשבון חשמל"),
+        crate::tasks::series_key("l1", t("לשלם חשבון חשמל", "Pay the electric bill")),
         crate::tasks::TaskMeta { minute: Some(8 * 60 + 15), rrule: Some("RRULE:FREQ=WEEKLY;BYDAY=SU,TU,FR".into()), start: Some(today - Duration::days(1)) },
     );
     app.ensure_tasks_calendar();
