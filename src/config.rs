@@ -119,6 +119,154 @@ pub enum ThemePref {
     Dark,
 }
 
+/// Snooze lengths offered everywhere (minutes).
+pub const SNOOZE_MINUTES: [u32; 9] = [1, 2, 3, 5, 10, 15, 30, 60, 120];
+
+pub fn snooze_name(m: u32) -> String {
+    match m {
+        1 => "1 minute".into(),
+        60 => "1 hour".into(),
+        m if m % 60 == 0 => format!("{} hours", m / 60),
+        m => format!("{m} minutes"),
+    }
+}
+
+/// How reminders are shown.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum NotifyStyle {
+    /// Windows' own notifications (Action Center). Windows decides where and how they look.
+    Windows,
+    /// The app's own popup window, which can be placed and colored.
+    Popup,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum PopupPos {
+    BottomRight,
+    TopRight,
+    BottomLeft,
+    TopLeft,
+    TopCenter,
+    BottomCenter,
+    Center,
+}
+
+impl PopupPos {
+    pub const ALL: [(PopupPos, &'static str); 7] = [
+        (PopupPos::BottomRight, "Bottom right"),
+        (PopupPos::TopRight, "Top right"),
+        (PopupPos::BottomLeft, "Bottom left"),
+        (PopupPos::TopLeft, "Top left"),
+        (PopupPos::TopCenter, "Top center"),
+        (PopupPos::BottomCenter, "Bottom center"),
+        (PopupPos::Center, "Middle of the screen"),
+    ];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum PopupScreen {
+    Main,
+    /// The monitor the mouse is on when the reminder fires.
+    Mouse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum PopupTheme {
+    /// Follows the app's theme setting.
+    App,
+    Light,
+    Dark,
+    /// Filled with the event's color.
+    EventColor,
+    /// Filled with `popup_color`.
+    Custom,
+}
+
+impl PopupTheme {
+    pub const ALL: [(PopupTheme, &'static str); 5] = [
+        (PopupTheme::App, "Same as the app"),
+        (PopupTheme::Light, "Light"),
+        (PopupTheme::Dark, "Dark"),
+        (PopupTheme::EventColor, "Event's color"),
+        (PopupTheme::Custom, "Custom color"),
+    ];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum PopupSize {
+    Small,
+    Normal,
+    Large,
+}
+
+impl PopupSize {
+    pub const ALL: [(PopupSize, &'static str); 3] = [(PopupSize::Small, "Small"), (PopupSize::Normal, "Normal"), (PopupSize::Large, "Large")];
+    pub fn scale(self) -> f32 {
+        match self {
+            PopupSize::Small => 0.85,
+            PopupSize::Normal => 1.0,
+            PopupSize::Large => 1.3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum PopupAnim {
+    Slide,
+    Fade,
+    None,
+}
+
+impl PopupAnim {
+    pub const ALL: [(PopupAnim, &'static str); 3] = [(PopupAnim::Slide, "Slide in"), (PopupAnim::Fade, "Fade in"), (PopupAnim::None, "Just appear")];
+}
+
+/// Reminder sound.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum NotifySound {
+    /// Windows' notification sound (follows Windows' sound and Do Not Disturb settings).
+    Windows,
+    Calendar,
+    Chimes,
+    Ding,
+    Chord,
+    Tada,
+    Message,
+    Alarm,
+    Ring,
+    /// `notify_sound_file`
+    Custom,
+}
+
+impl NotifySound {
+    pub const ALL: [(NotifySound, &'static str); 10] = [
+        (NotifySound::Windows, "Windows default"),
+        (NotifySound::Calendar, "Calendar"),
+        (NotifySound::Chimes, "Chimes"),
+        (NotifySound::Ding, "Ding"),
+        (NotifySound::Chord, "Chord"),
+        (NotifySound::Tada, "Tada"),
+        (NotifySound::Message, "Message"),
+        (NotifySound::Alarm, "Alarm"),
+        (NotifySound::Ring, "Ringing phone"),
+        (NotifySound::Custom, "My own sound file…"),
+    ];
+    /// The file in `C:\Windows\Media` this sound plays (None: Windows' toast sound / custom file).
+    pub fn media_file(self) -> Option<&'static str> {
+        Some(match self {
+            NotifySound::Windows | NotifySound::Calendar => "Windows Notify Calendar.wav",
+            NotifySound::Chimes => "chimes.wav",
+            NotifySound::Ding => "Windows Ding.wav",
+            NotifySound::Chord => "chord.wav",
+            NotifySound::Tada => "tada.wav",
+            NotifySound::Message => "Windows Notify Messaging.wav",
+            NotifySound::Alarm => "Alarm01.wav",
+            NotifySound::Ring => "Ring01.wav",
+            NotifySound::Custom => return None,
+        })
+    }
+}
+
 /// A named event color ("Work", "Gym"...), like Google Calendar's event labels.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct Label {
@@ -160,6 +308,25 @@ pub struct Settings {
     pub default_task_list: Option<String>,
     /// Per-calendar visibility toggled by the user. Missing => use Google's `selected` flag.
     pub cal_visible: HashMap<String, bool>,
+    // ---- notification look and sound
+    pub notify_style: NotifyStyle,
+    pub popup_pos: PopupPos,
+    pub popup_screen: PopupScreen,
+    pub popup_theme: PopupTheme,
+    pub popup_color: [u8; 3],
+    pub popup_size: PopupSize,
+    pub popup_rounded: bool,
+    pub popup_anim: PopupAnim,
+    /// Seconds before a popup goes away by itself; 0 = stays until dismissed.
+    pub popup_timeout: u32,
+    /// Hold popups back while a full-screen app, game or presentation is running.
+    pub popup_wait_fullscreen: bool,
+    pub notify_sound_kind: NotifySound,
+    pub notify_sound_file: String,
+    /// 0..=100
+    pub notify_volume: u32,
+    /// Repeat the sound until the reminder is snoozed or dismissed (popup style).
+    pub notify_repeat: bool,
 }
 
 impl Default for Settings {
@@ -182,6 +349,20 @@ impl Default for Settings {
             show_tasks: true,
             default_task_list: None,
             cal_visible: HashMap::new(),
+            notify_style: NotifyStyle::Windows,
+            popup_pos: PopupPos::BottomRight,
+            popup_screen: PopupScreen::Main,
+            popup_theme: PopupTheme::App,
+            popup_color: [0x0b, 0x57, 0xd0],
+            popup_size: PopupSize::Normal,
+            popup_rounded: true,
+            popup_anim: PopupAnim::Slide,
+            popup_timeout: 0,
+            popup_wait_fullscreen: true,
+            notify_sound_kind: NotifySound::Windows,
+            notify_sound_file: String::new(),
+            notify_volume: 80,
+            notify_repeat: false,
         }
     }
 }

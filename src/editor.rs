@@ -69,6 +69,19 @@ pub struct Editor {
     pub task_hide: bool,
 }
 
+impl Editor {
+    /// A new event or task with nothing entered (only the prefilled date, time and calendar).
+    fn is_blank(&self) -> bool {
+        self.key.is_none()
+            && self.task_target.is_none()
+            && [&self.title, &self.location, &self.description, &self.guest_input].iter().all(|t| t.trim().is_empty())
+            && self.guests.is_empty()
+            && self.attachments.is_empty()
+            && self.uploading == 0
+            && !self.add_meet
+    }
+}
+
 const UNITS: [(i64, &str); 4] = [(10080, "weeks"), (1440, "days"), (60, "hours"), (1, "minutes")];
 
 fn split_minutes(m: i64) -> (i64, i64) {
@@ -453,7 +466,7 @@ impl App {
         let wide = screen.width() > 900.0 && !ed.task;
         let w = if ed.task { 560.0f32.min(screen.width() - 60.0) } else if wide { 860.0 } else { (screen.width() - 60.0).max(420.0) };
 
-        egui::Modal::new(Id::unique("editor"))
+        let resp = egui::Modal::new(Id::unique("editor"))
             .frame(
                 Frame::popup(&ctx.global_style())
                     .fill(pal.bg)
@@ -549,6 +562,14 @@ impl App {
                 });
             });
 
+        // Clicking outside closes a new event or task that has nothing typed in it yet.
+        if resp.backdrop_response.clicked() && resp.is_top_modal && !resp.any_popup_open {
+            if ed.picker != 0 {
+                ed.picker = 0;
+            } else if ed.is_blank() {
+                keep = false;
+            }
+        }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if ed.picker != 0 {
                 ed.picker = 0;

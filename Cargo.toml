@@ -1,6 +1,6 @@
 [package]
 name = "calendar-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A lightweight native Windows client for Google Calendar and Google Tasks. No Electron, no browser engine."
 license = "MIT"
@@ -29,7 +29,7 @@ base64 = "0.23"
 getrandom = "0.3"
 open = "5"
 unicode-bidi = "0.3"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_Security", "Win32_UI_Controls_Dialogs"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_Security", "Win32_UI_Controls_Dialogs", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_Media_Multimedia", "Win32_Media"] }
 # Modern Windows notifications (toasts with snooze); just the WinRT bindings it needs.
 windows = { version = "0.62", default-features = false, features = ["std", "Data_Xml_Dom", "UI_Notifications", "Foundation"] }
 

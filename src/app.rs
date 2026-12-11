@@ -31,6 +31,8 @@ const CAL_COLORS: [u32; 24] = [
 ];
 
 pub enum Msg {
+    /// A sound file chosen for reminders.
+    SoundPicked(String),
     SignedIn(Result<auth::Grant, String>),
     Calendars(Result<Vec<Calendar>, String>),
     Events { cal_id: String, months: Vec<Ym>, generation: u64, result: Result<Vec<Event>, String> },
@@ -688,6 +690,12 @@ impl App {
             Msg::Planned(r) => self.on_planned(r),
             Msg::PlanAdded { cal, from, result } => self.on_plan_added(cal, from, result),
             Msg::Panicked => self.notify("Something went wrong talking to Google.".into()),
+            Msg::SoundPicked(path) => {
+                self.settings.notify_sound_file = path;
+                self.settings.notify_sound_kind = crate::config::NotifySound::Custom;
+                self.settings.save();
+                crate::sound::play(&self.settings, false);
+            }
         }
     }
 
@@ -2152,22 +2160,7 @@ impl App {
                     .color(pal.dim),
             );
             ui.add_enabled_ui(self.settings.notifications, |ui| {
-                changed |= ui.checkbox(&mut self.settings.notify_sound, "Play a sound").changed();
-                ui.horizontal(|ui| {
-                    ui.label("Default snooze");
-                    let mut m = self.settings.snooze_minutes;
-                    let name = |m: u32| if m == 60 { "1 hour".to_string() } else if m == 1 { "1 minute".into() } else { format!("{m} minutes") };
-                    ComboBox::from_id_salt("snooze").selected_text(name(m)).show_ui(ui, |ui| {
-                        for v in [5, 10, 15, 30, 60] {
-                            ui.selectable_value(&mut m, v, name(v));
-                        }
-                    });
-                    if m != self.settings.snooze_minutes {
-                        self.settings.snooze_minutes = m;
-                        changed = true;
-                    }
-                });
-                ui.label(RichText::new("Notifications have a Snooze button with a choice of 5 minutes to 1 hour.").size(12.0).color(pal.dim));
+                changed |= self.notification_look_ui(ui);
             });
             if !self.demo {
                 let running = notify::agent_running();
@@ -2177,11 +2170,6 @@ impl App {
                         .color(if running { Color32::from_rgb(0x1e, 0x8e, 0x3e) } else { pal.dim }),
                 );
                 ui.ctx().request_repaint_after(StdDuration::from_secs(1));
-                if ui.button("Send a test notification").clicked() {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe).arg("--test-notification").spawn();
-                    }
-                }
             }
 
             section(ui, "View options");

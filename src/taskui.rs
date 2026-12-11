@@ -83,12 +83,15 @@ fn task_event(id: String, title: &str, notes: &str, date: NaiveDate, minute: Opt
 
 /// Picks a file with the standard Windows "Open" dialog (blocking; call off the UI thread).
 fn pick_file(owner: isize) -> Option<std::path::PathBuf> {
+    pick_file_with(owner, "Attach a file", "All files\0*.*\0Documents\0*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.ppt;*.pptx;*.txt\0Images\0*.png;*.jpg;*.jpeg;*.gif;*.webp\0\0")
+}
+
+/// `filter`: pairs of "name\0pattern\0", ending with an extra "\0".
+pub fn pick_file_with(owner: isize, title: &str, filter: &str) -> Option<std::path::PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut buf = vec![0u16; 4096];
-    let filter: Vec<u16> = "All files\0*.*\0Documents\0*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.ppt;*.pptx;*.txt\0Images\0*.png;*.jpg;*.jpeg;*.gif;*.webp\0\0"
-        .encode_utf16()
-        .collect();
-    let title: Vec<u16> = "Attach a file".encode_utf16().chain(Some(0)).collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let mut ofn: OPENFILENAMEW = std::mem::zeroed();
         ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;

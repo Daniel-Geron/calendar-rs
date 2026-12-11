@@ -78,13 +78,19 @@ pub fn show(t: &Toast) -> windows::core::Result<()> {
     }
     x += "</binding></visual><actions>";
     if t.reminder {
-        // Windows allows at most 5 choices in a selection box
-        let choices = [5u32, 10, 15, 30, 60];
+        // Windows allows at most 5 choices in a selection box: a spread from 1 minute to an
+        // hour, with the default snooze swapped in for the closest one if it isn't there
+        let mut choices = vec![1u32, 5, 10, 30, 60];
+        if !choices.contains(&t.snooze) {
+            if let Some(i) = (0..choices.len()).min_by_key(|&i| choices[i].abs_diff(t.snooze)) {
+                choices[i] = t.snooze;
+            }
+            choices.sort_unstable();
+        }
         let def = choices.iter().copied().min_by_key(|c| c.abs_diff(t.snooze)).unwrap_or(5);
         x += &format!(r#"<input id="snoozeTime" type="selection" defaultInput="{def}">"#);
-        for c in choices {
-            let label = if c == 60 { "1 hour".to_string() } else if c == 1 { "1 minute".into() } else { format!("{c} minutes") };
-            x += &format!(r#"<selection id="{c}" content="{label}"/>"#);
+        for &c in &choices {
+            x += &format!(r#"<selection id="{c}" content="{}"/>"#, crate::config::snooze_name(c));
         }
         x += "</input>";
         x += r#"<action activationType="system" arguments="snooze" hint-inputId="snoozeTime" content=""/>"#;

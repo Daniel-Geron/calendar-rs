@@ -94,9 +94,17 @@ This needs the PC on, because the helper does the adding. If the PC is off at th
 
 - puts a calendar icon in the tray and starts with Windows (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `gcal-rs notifications`)
 - syncs the next two days every 4 minutes, and right away when you change something in the app
-- shows a Windows notification when an event's popup reminder is due (each event's own reminders, or the calendar's defaults), with optional sound. Notifications have a **Snooze** button (5, 10, 15, 30 or 60 minutes; the default is in Settings), **Dismiss**, and **Join** for events with a Meet link. Clicking the notification opens the calendar.
+- shows a Windows notification when an event's popup reminder is due (each event's own reminders, or the calendar's defaults), with optional sound. Notifications have a **Snooze** button (1, 5, 10, 30 or 60 minutes, plus your default; Windows allows five choices), **Dismiss**, and **Join** for events with a Meet link. Clicking the notification opens the calendar.
 - adds scheduled tasks to Google Tasks when they come due, and tells you with a notification
 - tray menu: Open calendar, Pause for 1 hour, Sync now, Turn off notifications, Quit
+
+**Customize them** in Settings → Notifications:
+
+- **Style:** Windows' own notification, or a **Calendar popup** drawn by the app. Windows decides where its notifications go and how they look; the popup is yours to place and color.
+- **Popup position:** any corner, top or bottom center, or the middle of the screen, on the main screen or whichever screen the mouse is on. Several reminders stack.
+- **Popup look:** light, dark, the app's theme, filled with the event's color, or a custom color; small, normal or large; rounded or square corners; slide-in, fade-in or no animation. It can stay until you close it or go away after 8 seconds to 5 minutes (the timer pauses while the mouse is over it). It never takes the keyboard focus, and it waits while a full-screen game, video or presentation is running.
+- **Sound:** Windows' notification sound, one of several built-in Windows sounds (chimes, ding, alarm, ringing phone…) or your own WAV/MP3 file, with a volume slider and an option to keep playing until you snooze or dismiss (popup style).
+- **Snooze:** the popup's Snooze button uses your default; the arrow next to it offers 1, 2, 3, 5, 10, 15 or 30 minutes, 1 hour or 2 hours. The default can be anything from 1 minute to 2 hours.
 
 It is on by default after sign-in. To turn it off, uncheck **Settings → Desktop notifications** or use **Turn off notifications** in the tray menu. Either one stops the helper and removes it from startup, unless scheduled tasks are still waiting. In that case it stays running silently until they have been added. Signing out stops it. **Settings → Send a test notification** shows what a reminder looks like.
 
@@ -163,6 +171,9 @@ Sign out from Settings (⚙). This revokes the token and clears the cache.
 | `src/icon.rs` | the app/tray icon, drawn in code |
 | `src/notify.rs` | background helper: tray icon, reminders, adds scheduled tasks, autostart |
 | `src/toast.rs` | Windows notifications with Snooze / Dismiss / Join, app identity registration |
+| `src/popup.rs` | the app's own reminder popups (Win32 + GDI): position, colors, size, animation, snooze |
+| `src/sound.rs` | reminder sounds (Windows sounds or your own file) with volume and repeat |
+| `src/notifyui.rs` | Settings → Notifications: style, popup look and sound |
 | `src/tasks.rs` | Google Tasks model and the local schedule of not-yet-due tasks |
 | `src/taskui.rs` | tasks in the calendar, task popup and editor mode, attachments, permission banner |
 | `src/editor.rs` | the event editor (repeat, Meet, reminders, guests…) |

@@ -8,7 +8,7 @@
 
 use crate::api::Api;
 use crate::auth;
-use crate::config::{self, Settings};
+use crate::config::{self, NotifySound, NotifyStyle, Settings};
 use crate::model::{Event, fmt_time_range};
 use chrono::{DateTime, Duration, Local};
 use std::cell::RefCell;
@@ -41,6 +41,8 @@ const CMD_PAUSE: usize = 2;
 const CMD_OFF: usize = 3;
 const CMD_QUIT: usize = 4;
 const CMD_SYNC: usize = 5;
+
+const TASK_COLOR: [u8; 3] = [0x1a, 0x73, 0xe8];
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -106,14 +108,33 @@ pub fn set_autostart(enable: bool) {
     }
 }
 
-/// Shows a sample reminder, so the user can see what notifications look like.
+/// Shows a sample reminder in the chosen style, so the user can see what notifications look like.
 pub fn test_notification() {
     let s = Settings::load();
+    let when = Local::now() + Duration::minutes(10);
+    let lines = vec![format!("In 10 min · {}", when.format(if s.use_24h { "%H:%M" } else { "%-I:%M %p" })), "This is how reminders will look".to_string()];
+    let c = crate::popup::Content { title: "Test reminder".into(), lines, join: Some("https://meet.google.com/".into()), color: [0x03, 0x9b, 0xe5], reminder: true };
+    if s.notify_style == NotifyStyle::Popup {
+        crate::popup::dpi_aware();
+        crate::popup::show(c, &s, s.notify_sound);
+        crate::popup::run_until_closed();
+        return;
+    }
     crate::toast::register();
-    let lines = vec!["In 10 min · 10:00 – 11:00".to_string(), "This is how reminders will look".to_string()];
-    let t = crate::toast::Toast { title: "Test reminder", lines: &lines, join: None, sound: s.notify_sound, snooze: s.snooze_minutes, reminder: true };
+    let system_sound = s.notify_sound && s.notify_sound_kind == NotifySound::Windows;
+    let t = crate::toast::Toast { title: &c.title, lines: &c.lines, join: None, sound: system_sound, snooze: s.snooze_minutes, reminder: true };
     if let Err(e) = crate::toast::show(&t) {
         eprintln!("toast failed: {e}");
+    }
+    if s.notify_sound && !system_sound {
+        crate::sound::play(&s, false);
+        // keep the process alive while the sound plays
+        let start = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        while crate::sound::playing() && start.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        crate::sound::stop();
     }
 }
 
@@ -146,6 +167,8 @@ struct Due {
     title: String,
     body: String,
     join: Option<String>,
+    /// The event's color, for the popup's stripe or fill.
+    color: [u8; 3],
     /// A task just added to Google Tasks (not an event reminder).
     task: bool,
 }
@@ -224,6 +247,7 @@ fn collect(api: &Api) -> Result<Vec<Due>, String> {
                     title: ev.title_or_default(),
                     body: describe(&ev, settings.use_24h),
                     join: ev.meet.clone(),
+                    color: ev.color_id.as_deref().and_then(crate::model::event_color).map_or(c.color, |c| [c.r(), c.g(), c.b()]),
                     task: false,
                 });
             }
@@ -244,6 +268,7 @@ fn collect(api: &Api) -> Result<Vec<Due>, String> {
                     title,
                     body: format!("Task · {when} · {}", crate::model::fmt_time(&at, settings.use_24h)),
                     join: None,
+                    color: TASK_COLOR,
                     task: false,
                 });
             }
@@ -272,7 +297,7 @@ fn describe(ev: &Event, h24: bool) -> String {
     if ev.location.is_empty() { when } else { format!("{when}\n{}", ev.location) }
 }
 
-fn open_app() {
+pub(crate) fn open_app() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).spawn();
     }
@@ -311,7 +336,7 @@ unsafe fn show_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, sound: 
     }
 }
 
-fn make_icon() -> HICON {
+pub(crate) fn make_icon() -> HICON {
     let (rgba, w, h) = crate::icon::rgba(64);
     let mut bgra = rgba.clone();
     for px in bgra.chunks_exact_mut(4) {
@@ -337,7 +362,7 @@ fn tick(a: &mut Agent) {
             } else {
                 "Open Calendar and click Reconnect so scheduled tasks can be added to Google Tasks."
             };
-            notify_user(a, "Calendar", &[msg.to_string()], None, false, &settings);
+            notify_user(a, info("Calendar", msg), &settings);
         }
     }
     let now = Local::now();
@@ -362,18 +387,41 @@ fn tick(a: &mut Agent) {
         a.fired.retain(|_, t| *t > cutoff);
         save_fired(&a.fired);
     }
+    let popups = settings.notify_style == NotifyStyle::Popup;
+    // hold popups back during full-screen apps, games and presentations
+    if popups && settings.popup_wait_fullscreen && crate::popup::fullscreen_busy() {
+        return;
+    }
+    // snoozed popups whose time has come
+    for c in crate::popup::take_snoozed() {
+        notify_user(a, c, &settings);
+    }
     // one notification per tick, so several at once don't replace each other
     if let Some(d) = a.queue.pop_front() {
         let lines: Vec<String> = d.body.lines().map(String::from).collect();
-        notify_user(a, &d.title, &lines, d.join.as_deref(), !d.task, &settings);
+        let c = crate::popup::Content { title: d.title, lines, join: d.join, color: d.color, reminder: !d.task };
+        notify_user(a, c, &settings);
     }
 }
 
-/// A modern toast (with snooze) if Windows allows it, else a classic tray balloon.
-fn notify_user(a: &Agent, title: &str, lines: &[String], join: Option<&str>, reminder: bool, settings: &Settings) {
-    let t = crate::toast::Toast { title, lines, join, sound: settings.notify_sound, snooze: settings.snooze_minutes, reminder };
+fn info(title: &str, msg: &str) -> crate::popup::Content {
+    crate::popup::Content { title: title.into(), lines: vec![msg.into()], join: None, color: TASK_COLOR, reminder: false }
+}
+
+/// The app's own popup, or a modern toast (with snooze) if Windows allows it, else a classic
+/// tray balloon.
+fn notify_user(a: &Agent, c: crate::popup::Content, settings: &Settings) {
+    if settings.notify_style == NotifyStyle::Popup {
+        crate::popup::show(c, settings, settings.notify_sound);
+        return;
+    }
+    let system_sound = settings.notify_sound && settings.notify_sound_kind == NotifySound::Windows;
+    let t = crate::toast::Toast { title: &c.title, lines: &c.lines, join: c.join.as_deref(), sound: system_sound, snooze: settings.snooze_minutes, reminder: c.reminder };
     if crate::toast::show(&t).is_err() {
-        unsafe { show_balloon(a.hwnd, a.icon, title, &lines.join("\n"), settings.notify_sound) };
+        unsafe { show_balloon(a.hwnd, a.icon, &c.title, &c.lines.join("\n"), system_sound) };
+    }
+    if settings.notify_sound && !system_sound {
+        crate::sound::play(settings, false);
     }
 }
 
@@ -400,6 +448,7 @@ fn run_schedule(api: &Api, shared: &Shared) {
                     title: t.title.clone(),
                     body: format!("Added to Google Tasks · {when}"),
                     join: None,
+                    color: TASK_COLOR,
                     task: true,
                 });
             }
@@ -509,6 +558,7 @@ pub fn run_agent() {
         return;
     };
     crate::toast::register();
+    crate::popup::dpi_aware();
     let shared = Arc::new(Shared::default());
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
     {
