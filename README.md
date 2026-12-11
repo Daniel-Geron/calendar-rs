@@ -17,6 +17,8 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 - ⌨️ The Google Calendar keyboard shortcuts you already know
 - 🔒 Your data goes only between your PC and Google, through your own OAuth client
 
+**[⬇ Download the latest release](https://github.com/Daniel-Geron/calendar-rs/releases/latest)**: one `gcal.exe`, no installer. You'll need your own free Google OAuth client; see [Setup](#setup-one-time).
+
 > *Screenshots are from `gcal.exe --demo`, which uses made-up events and needs no Google account.*
 
 ## Memory use
