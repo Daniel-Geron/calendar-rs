@@ -785,6 +785,9 @@ impl App {
                     });
                 }
             });
+        if let Some(rr) = &resp {
+            crate::anim::pop(ctx, "event_popup", rr.response.layer_id, rr.response.rect, 6.0);
+        }
         if let Some(rr) = resp {
             let menu_open = egui::Popup::is_any_open(ctx);
             if p.opened != self.frame_nr && rr.response.clicked_elsewhere() && self.editor.is_none() && !menu_open {

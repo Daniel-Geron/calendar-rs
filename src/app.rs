@@ -1537,20 +1537,21 @@ impl App {
             .resizable(false)
             .show(ui, |ui| self.top_bar(ui));
 
-        if self.settings.sidebar {
-            egui::Panel::left("side")
-                .exact_size(256.0)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(Frame::new().fill(pal.side).inner_margin(Margin { left: 14, right: 14, top: 2, bottom: 8 }))
-                .show(ui, |ui| self.sidebar(ui));
-        }
+        // the sidebar slides in and out
+        let mut sidebar = self.settings.sidebar;
+        egui::Panel::left("side")
+            .exact_size(256.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(pal.side).inner_margin(Margin { left: 14, right: 14, top: 2, bottom: 8 }))
+            .show_collapsible(ui, &mut sidebar, |ui| self.sidebar(ui));
+        let side_open = ctx.animate_bool_with_time(Id::unique("side_margin"), self.settings.sidebar, crate::anim::DUR);
 
         self.ensure_loaded();
 
         egui::CentralPanel::no_frame()
             .frame(Frame::new().fill(pal.side).inner_margin(Margin {
-                left: if self.settings.sidebar { 0 } else { 14 },
+                left: ((1.0 - side_open) * 14.0).round() as i8,
                 right: 14,
                 top: 0,
                 bottom: 14,
@@ -1562,19 +1563,31 @@ impl App {
                     .inner_margin(Margin { left: 0, right: 6, top: 6, bottom: 6 })
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
-                        if self.search.results.is_some() {
-                            self.search_view(ui);
-                            return;
-                        }
-                        match self.settings.view {
-                            View::Day | View::Week | View::FourDays => {
-                                let days = self.visible_days();
-                                self.time_grid(ui, &days);
+                        // slide when going to the next/previous period, fade when switching views
+                        let searching = self.search.results.is_some();
+                        let view = if searching { 99 } else { self.settings.view as u32 };
+                        let first = match self.settings.view {
+                            View::Day | View::Week | View::FourDays => self.visible_days().first().copied().unwrap_or(self.cursor),
+                            View::Month => self.cursor.with_day(1).unwrap_or(self.cursor),
+                            View::Year => self.cursor.with_ordinal(1).unwrap_or(self.cursor),
+                            View::Schedule => self.cursor,
+                        };
+                        let period = if searching { 0 } else { first.num_days_from_ce() as i64 };
+                        crate::anim::page(ui, view, period, |ui| {
+                            if searching {
+                                self.search_view(ui);
+                                return;
                             }
-                            View::Month => self.month_view(ui),
-                            View::Year => self.year_view(ui),
-                            View::Schedule => self.schedule_view(ui),
-                        }
+                            match self.settings.view {
+                                View::Day | View::Week | View::FourDays => {
+                                    let days = self.visible_days();
+                                    self.time_grid(ui, &days);
+                                }
+                                View::Month => self.month_view(ui),
+                                View::Year => self.year_view(ui),
+                                View::Schedule => self.schedule_view(ui),
+                            }
+                        });
                     });
             });
 
@@ -1603,7 +1616,7 @@ impl App {
         let undo = t.undo.clone();
         let mut close = false;
         let mut do_undo = false;
-        egui::Area::new(Id::unique("toast"))
+        let shown = egui::Area::new(Id::unique("toast"))
             .anchor(Align2::LEFT_BOTTOM, vec2(24.0, -24.0))
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
@@ -1628,6 +1641,7 @@ impl App {
                         });
                     });
             });
+        crate::anim::pop(ctx, "toast", shown.response.layer_id, shown.response.rect, 14.0);
         if do_undo {
             self.toast = None;
             if let Some(u) = undo {
@@ -1883,6 +1897,9 @@ impl App {
                 }
             });
 
+        if let Some(r) = &resp {
+            crate::anim::pop(ctx, "event_popup", r.response.layer_id, r.response.rect, 6.0);
+        }
         if let Some(r) = resp {
             let menu_open = egui::Popup::is_any_open(ctx);
             if p.opened != self.frame_nr && r.response.clicked_elsewhere() && self.editor.is_none() && !menu_open {
@@ -1925,7 +1942,7 @@ impl App {
             ScopedOp::Delete => "Delete recurring event",
             _ => "Edit recurring event",
         };
-        egui::Modal::new(Id::unique("scope"))
+        let shown = egui::Modal::new(Id::unique("scope"))
             .frame(Frame::popup(&ctx.global_style()).fill(pal.bg).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(24)))
             .show(ctx, |ui| {
                 ui.set_width(320.0);
@@ -1947,6 +1964,7 @@ impl App {
                     }
                 });
             });
+        crate::anim::pop(ctx, "scope", shown.response.layer_id, shown.response.rect, 10.0);
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             keep = false;
         }
@@ -2111,6 +2129,7 @@ impl App {
                 });
             }
         });
+        crate::anim::pop(ctx, "modal", resp.response.layer_id, resp.response.rect, 10.0);
         if resp.should_close() || ctx.input(|i| i.key_pressed(Key::Escape)) {
             keep = false;
         }

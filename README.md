@@ -62,6 +62,7 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 - **Create a new calendar** or **subscribe** to one by ID or email (the + next to "Other calendars")
 - Settings (`S`): notifications, weekends, declined events, week numbers, week start, 12/24h, default event duration, hour height, theme, sign out
 - Google Calendar keyboard shortcuts: `T` today, `D` `X` `W` `M` `Y` `A` views, `J`/`K` (or arrows) next/previous, `C` create, `E` edit, `Del` delete, `/` search, `G` go to date, `R` refresh, `S` settings, `L` plan my days, `?` list of shortcuts
+- **Smooth transitions**: dialogs and popups fade and grow in, the calendar slides when you go to the next or previous week, views fade when you switch, and the sidebar slides open and closed. Each takes about a sixth of a second, and nothing is redrawn once it ends.
 - **Right-to-left text** (Hebrew, Arabic), including lines that mix Hebrew with English and numbers, using the Unicode bidi algorithm
 - **Event labels** like Google Calendar's (Gym/Exercise, Work, Finance…): named colors in the right-click menu and the editor. The pencil in that menu renames, recolors, adds or removes them.
 - **Attachments**: "Add attachment" in the editor uploads a file to your Google Drive and attaches it to the event (the same way Google Calendar does). Attachments show in the event popup.
@@ -189,6 +190,7 @@ Sign out from Settings (⚙). This revokes the token and clears the cache.
 | `src/views.rs` | day/4-day/week grid, month, year, schedule, search results, mini month |
 | `src/model.rs` | event model, colors, date helpers |
 | `src/theme.rs` | palette, fonts, egui style |
+| `src/anim.rs` | short transitions for dialogs, popups, views and the sidebar |
 
 Debug aid: set `GCAL_TRACE=1` to log per-frame render times to `%APPDATA%\gcal-rs\trace.log`.
 

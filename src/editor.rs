@@ -563,6 +563,7 @@ impl App {
             });
 
         // Clicking outside closes a new event or task that has nothing typed in it yet.
+        crate::anim::pop(ctx, "editor", resp.response.layer_id, resp.response.rect, 10.0);
         if resp.backdrop_response.clicked() && resp.is_top_modal && !resp.any_popup_open {
             if ed.picker != 0 {
                 ed.picker = 0;

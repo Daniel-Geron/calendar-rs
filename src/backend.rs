@@ -50,8 +50,9 @@ pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, mak
     ctx.set_request_repaint_callback(move |info| {
         let _ = proxy.send_event(UserEvent::Repaint(info.delay));
     });
-    // Instant hover/press feedback; avoids a burst of animation frames on every mouse move.
-    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    // Short fades for popups, menus, dropdowns, dialogs and the sidebar (see anim.rs). Kept
+    // brief so they never get in the way, and frames are only drawn while one runs.
+    ctx.all_styles_mut(|s| s.animation_time = crate::anim::DUR);
     // Draw circles as real geometry instead of sampling pre-rasterized discs from the atlas.
     ctx.tessellation_options_mut(|o| o.prerasterized_discs = false);
     let mut runner = Runner {
