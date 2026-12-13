@@ -186,7 +186,10 @@ fn line_runs(line: &str, rtl: bool) -> Vec<(std::ops::Range<usize>, bool)> {
 /// character. So: lay the text out in visual order (correct picture), then replace every row's
 /// glyph list with one glyph per logical character whose x is where the cursor goes *before*
 /// that character (its left edge for LTR, its right edge for RTL). RTL rows are right-aligned.
-fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, multiline: bool) -> Arc<Galley> {
+///
+/// `boxes` (if given) receives, per row, each logical character's (left, width) in row coordinates,
+/// so selections can be painted where the characters really are.
+fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, multiline: bool, mut boxes: Option<&mut Vec<Vec<(f32, f32)>>>) -> Arc<Galley> {
     let fmt = TextFormat::simple(font.clone(), color);
     if !has_rtl(text) {
         let mut job = LayoutJob::single_section(text.to_owned(), fmt);
@@ -258,6 +261,9 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
 
     let mut g: Galley = (*visual).clone();
     let mut right = g.rect.right();
+    if let Some(b) = boxes.as_deref_mut() {
+        b.clear();
+    }
     for (i, (t, newline, rtl)) in rows.iter().enumerate() {
         let placed = &mut g.rows[i];
         let content_w = placed.row.size.x;
@@ -289,6 +295,9 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
         }
         let scale = if x > 0.0 { content_w / x } else { 1.0 };
         let off = if *rtl && width > content_w { width - content_w } else { 0.0 };
+        if let Some(b) = boxes.as_deref_mut() {
+            b.push(geo.iter().map(|&(l, w, _)| (l * scale, w * scale)).collect());
+        }
         placed.pos.x += off;
         right = right.max(placed.pos.x + content_w);
         placed.ends_with_newline = *newline;
@@ -322,14 +331,6 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
     Arc::new(g)
 }
 
-/// A `TextEdit::layouter` that shows mixed Hebrew/English correctly (see [`edit_galley`]).
-pub fn layouter(font: FontId, multiline: bool) -> impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> Arc<Galley> {
-    move |ui, buf, w| {
-        let color = ui.visuals().text_color();
-        edit_galley(ui, buf.as_str(), font.clone(), color, w, multiline)
-    }
-}
-
 /// Cursor index (in chars) closest to `p` (galley coordinates).
 fn cursor_at(g: &Galley, p: egui::Vec2) -> usize {
     let mut base = 0;
@@ -350,8 +351,64 @@ fn cursor_at(g: &Galley, p: egui::Vec2) -> usize {
     best.1
 }
 
-/// A text box that handles Hebrew / mixed text: shows it in the right order, places the cursor
-/// where you click, and makes ←/→ move visually in right-to-left text.
+/// Where the cursor sits before logical character `idx`: (row, x in galley coordinates).
+fn caret_x(g: &Galley, idx: usize) -> (usize, f32) {
+    let lc = g.layout_from_cursor(egui::text::CCursor::new(idx));
+    let row = lc.row.min(g.rows.len().saturating_sub(1));
+    match g.rows.get(row) {
+        Some(r) => (row, r.pos.x + r.x_offset(lc.column)),
+        None => (0, 0.0),
+    }
+}
+
+/// First logical index of every row and its character count.
+fn row_starts(g: &Galley) -> Vec<(usize, usize)> {
+    let mut base = 0;
+    g.rows
+        .iter()
+        .map(|r| {
+            let n = r.glyphs.len();
+            let out = (base, n);
+            base += n + usize::from(r.ends_with_newline);
+            out
+        })
+        .collect()
+}
+
+/// The cursor one step to the visual right (or left) of `idx`: what ←/→ should do in mixed
+/// text, where "next character" and "one step right" aren't the same thing.
+fn visual_step(g: &Galley, idx: usize, right: bool, total: usize) -> usize {
+    let rows = row_starts(g);
+    let (r, x) = caret_x(g, idx);
+    let Some(&(base, n)) = rows.get(r) else { return idx };
+    let mut best: Option<(f32, usize)> = None;
+    for k in base..=base + n {
+        if k == idx {
+            continue;
+        }
+        let kx = caret_x(g, k).1;
+        let d = if right { kx - x } else { x - kx };
+        if d > 0.5 && best.is_none_or(|b| d < b.0) {
+            best = Some((d, k));
+        }
+    }
+    if let Some((_, k)) = best {
+        return k;
+    }
+    // at the row's visual edge: continue on the next/previous row in reading order
+    let row_rtl = n > 0 && caret_x(g, base).1 > caret_x(g, base + n).1;
+    if right != row_rtl {
+        let nl = usize::from(g.rows[r].ends_with_newline);
+        (base + n + nl).min(total)
+    } else if base > 0 {
+        base - 1
+    } else {
+        idx
+    }
+}
+
+/// A text box that handles Hebrew / mixed text: shows it in the right order, and makes the
+/// cursor, ←/→, dragging and the selection highlight follow what's on screen.
 pub fn text_edit(
     ui: &mut egui::Ui,
     text: &mut String,
@@ -360,31 +417,127 @@ pub fn text_edit(
     salt: &str,
     cfg: impl FnOnce(egui::TextEdit) -> egui::TextEdit,
 ) -> egui::Response {
+    use egui::text::{CCursor, CCursorRange};
     let id = ui.make_persistent_id(("bidi_edit", salt));
-    if starts_rtl(text) && ui.memory(|m| m.has_focus(id)) {
+    // Mixed text: egui's own cursor/selection logic assumes left-to-right glyph order, so we
+    // handle the arrows and paint the caret and selection ourselves.
+    let custom = has_rtl(text);
+    let focused = ui.memory(|m| m.has_focus(id));
+    let mut arrows: Vec<(bool, bool)> = vec![]; // (right, shift)
+    if custom && focused {
+        let rtl = starts_rtl(text);
         ui.input_mut(|i| {
-            for e in &mut i.events {
-                if let egui::Event::Key { key, .. } = e {
-                    *key = match *key {
-                        egui::Key::ArrowLeft => egui::Key::ArrowRight,
-                        egui::Key::ArrowRight => egui::Key::ArrowLeft,
-                        k => k,
-                    };
+            i.events.retain_mut(|e| {
+                if let egui::Event::Key { key: key @ (egui::Key::ArrowLeft | egui::Key::ArrowRight), pressed, modifiers, .. } = e {
+                    if modifiers.ctrl || modifiers.alt || modifiers.command {
+                        // word jumps stay logical; in a right-to-left line that means swapped
+                        if rtl {
+                            *key = if *key == egui::Key::ArrowLeft { egui::Key::ArrowRight } else { egui::Key::ArrowLeft };
+                        }
+                        return true;
+                    }
+                    if *pressed {
+                        arrows.push((*key == egui::Key::ArrowRight, modifiers.shift));
+                    }
+                    return false;
                 }
-            }
+                true
+            });
         });
     }
-    let pressed = ui.input(|i| i.pointer.any_pressed());
-    let mut lay = layouter(font.clone(), multiline);
-    let te = if multiline { egui::TextEdit::multiline(text) } else { egui::TextEdit::singleline(text) };
-    let out = cfg(te.id(id).font(font).layouter(&mut lay)).show(ui);
-    if pressed && out.response.response.is_pointer_button_down_on() && has_rtl(&out.galley.job.text) {
-        if let Some(p) = out.response.response.interact_pointer_pos() {
-            let idx = cursor_at(&out.galley, p - out.galley_pos);
-            let mut st = out.state.clone();
-            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(idx))));
-            st.store(ui.ctx(), id);
-            ui.ctx().request_repaint();
+    let (pressed, shift, multi_click) = ui.input(|i| {
+        let p = egui::PointerButton::Primary;
+        (i.pointer.any_pressed(), i.modifiers.shift, i.pointer.button_double_clicked(p) || i.pointer.button_triple_clicked(p))
+    });
+    let caret_stroke = ui.visuals().text_cursor.stroke;
+    let sel_fill = ui.visuals().selection.bg_fill;
+    let mut boxes: Vec<Vec<(f32, f32)>> = vec![];
+    let out = ui
+        .scope(|ui| {
+            if custom {
+                ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
+                ui.visuals_mut().text_cursor.stroke.color = Color32::TRANSPARENT;
+            }
+            let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, w: f32| {
+                let color = ui.visuals().text_color();
+                edit_galley(ui, buf.as_str(), font.clone(), color, w, multiline, Some(&mut boxes))
+            };
+            let te = if multiline { egui::TextEdit::multiline(text) } else { egui::TextEdit::singleline(text) };
+            cfg(te.id(id).font(font.clone()).layouter(&mut lay)).show(ui)
+        })
+        .inner;
+    if !custom {
+        return out.response.response;
+    }
+    let g = &out.galley;
+    let total = text.chars().count();
+    let resp = &out.response.response;
+    let mut st = out.state.clone();
+    let mut range = st.cursor.char_range();
+    let old = range.map(|r| (r.primary.index, r.secondary.index));
+    if resp.is_pointer_button_down_on() && !multi_click {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let idx = CCursor::new(cursor_at(g, p - out.galley_pos));
+            range = Some(match range {
+                // press: put the cursor there (shift+press extends); drag: move the free end
+                Some(r) if !pressed || shift => CCursorRange { primary: idx, secondary: r.secondary, h_pos: None },
+                _ => CCursorRange::one(idx),
+            });
+        }
+    }
+    for (right, sh) in arrows {
+        let Some(r) = range else { break };
+        let (p, s) = (r.primary.index.0, r.secondary.index.0);
+        let new = if !sh && p != s {
+            // collapse the selection to its left/right end
+            let (px, sx) = (caret_x(g, p), caret_x(g, s));
+            let p_further = if px.0 != sx.0 { (px.0 > sx.0) == right } else { (px.1 > sx.1) == right };
+            CCursorRange::one(CCursor::new(if p_further { p } else { s }))
+        } else {
+            let to = CCursor::new(visual_step(g, p, right, total));
+            if sh { CCursorRange { primary: to, secondary: r.secondary, h_pos: None } } else { CCursorRange::one(to) }
+        };
+        range = Some(new);
+    }
+    if range.map(|r| (r.primary.index, r.secondary.index)) != old {
+        st.cursor.set_char_range(range);
+        st.store(ui.ctx(), id);
+        ui.ctx().request_repaint();
+    }
+
+    // paint the selection and the caret where the characters really are
+    let painter = ui.painter_at(resp.rect);
+    if let Some(r) = range {
+        let [a, b] = r.sorted_cursors();
+        let (a, b) = (a.index.0, b.index.0);
+        let rows = row_starts(g);
+        for (ri, &(base, n)) in rows.iter().enumerate() {
+            let (lo, hi) = (a.max(base), b.min(base + n));
+            if lo >= hi {
+                continue;
+            }
+            let Some(bx) = boxes.get(ri) else { continue };
+            let row = &g.rows[ri];
+            let mut spans: Vec<(f32, f32)> = (lo..hi).filter_map(|k| bx.get(k - base)).map(|&(l, w)| (row.pos.x + l, row.pos.x + l + w)).collect();
+            spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let mut merged: Vec<(f32, f32)> = vec![];
+            for sp in spans {
+                match merged.last_mut() {
+                    Some(m) if sp.0 <= m.1 + 0.5 => m.1 = m.1.max(sp.1),
+                    _ => merged.push(sp),
+                }
+            }
+            for (l, rr) in merged {
+                let rect = egui::Rect::from_min_max(out.galley_pos + egui::vec2(l, row.pos.y), out.galley_pos + egui::vec2(rr, row.pos.y + row.size.y));
+                painter.rect_filled(rect, 0.0, sel_fill.gamma_multiply(0.5));
+            }
+        }
+        if resp.has_focus() {
+            let (ri, x) = caret_x(g, r.primary.index.0);
+            if let Some(row) = g.rows.get(ri) {
+                let top = out.galley_pos + egui::vec2(x, row.pos.y);
+                painter.line_segment([top, top + egui::vec2(0.0, row.size.y)], caret_stroke);
+            }
         }
     }
     out.response.response

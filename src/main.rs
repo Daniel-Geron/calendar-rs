@@ -28,15 +28,19 @@ mod views;
 fn main() {
     // `gcal.exe --background`: headless reminder agent (tray icon + Windows notifications).
     // `gcalrs:` links (clicking a notification) just open the app.
-    if std::env::args().any(|a| a == "--background") {
+    // A `gcalrs:` link can be started by any web page, so when the app was started by one,
+    // no other switches count.
+    let from_link = std::env::args().skip(1).any(|a| a.to_ascii_lowercase().starts_with("gcalrs:"));
+    let flag = |f: &str| !from_link && std::env::args().any(|a| a == f);
+    if flag("--background") {
         notify::run_agent();
         return;
     }
-    if std::env::args().any(|a| a == "--test-notification") {
+    if flag("--test-notification") {
         notify::test_notification();
         return;
     }
-    let demo = std::env::args().any(|a| a == "--demo");
+    let demo = flag("--demo");
     if !demo && !notify::claim_main_instance() {
         return; // already open; it was brought to the front
     }

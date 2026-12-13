@@ -180,6 +180,7 @@ pub enum Action {
     MoveDays { key: EvKey, days: i64 },
     Recolor(EvKey, Option<String>),
     Duplicate(EvKey),
+    ToTask(EvKey),
     Delete(EvKey),
     Edit(EvKey),
     /// A search result (may be outside the loaded months).
@@ -851,6 +852,29 @@ impl App {
         self.mutate(None, vec![c.clone()], move |api| api.delete(&c, &i).map(|_| None));
     }
 
+    /// After "Convert to task" saved the task: remove the event it was made from. A repeating
+    /// event made into a repeating task loses this and the following occurrences (the past ones
+    /// stay); otherwise just this one.
+    pub fn finish_convert(&mut self, ev: Event, remove: bool, repeating: bool) {
+        if !remove || !self.writable(&ev) {
+            return;
+        }
+        if ev.recurring() {
+            let scope = if repeating { Scope::Following } else { Scope::This };
+            let d = ScopeDialog { ev, op: ScopedOp::Delete, allow_this: true, choice: scope };
+            self.run_scoped(d, scope);
+            return;
+        }
+        let key = ev.key();
+        self.remove_local(&key);
+        self.notify_undo("Converted to a task", Undo::Restore(ev));
+        if self.demo {
+            return;
+        }
+        let (c, i) = key;
+        self.mutate(None, vec![c.clone()], move |api| api.delete(&c, &i).map(|_| None));
+    }
+
     fn undo(&mut self, u: Undo) {
         match u {
             Undo::Restore(ev) => {
@@ -1207,6 +1231,11 @@ impl App {
                         self.open_duplicate(&ev);
                     }
                 }
+                Action::ToTask(key) => {
+                    if let Some(ev) = self.find_event(&key) {
+                        self.open_convert_to_task(&ev);
+                    }
+                }
                 Action::Delete(key) => self.request_delete(key),
                 Action::Edit(key) => {
                     if let Some(ev) = self.find_event(&key) {
@@ -1431,6 +1460,7 @@ impl App {
             if self.calendars.is_empty() {
                 ui.label(RichText::new("Loading calendars…").color(pal.dim));
             }
+            self.undated_tasks_ui(ui);
         });
     }
 
@@ -1710,6 +1740,9 @@ impl App {
                     })
                     .response
                     .on_hover_text("Options");
+                    if icon_button(ui, icon::TASK, "Convert to task").clicked() {
+                        self.actions.push(Action::ToTask(ev.key()));
+                    }
                     if writable {
                         if icon_button(ui, icon::DELETE, "Delete event (Del)").clicked() {
                             p.confirm_delete = true;
@@ -1750,7 +1783,7 @@ impl App {
                             .fill(pal.accent)
                             .corner_radius(CornerRadius::same(18));
                         if ui.add(b).clicked() {
-                            let _ = open::that_detached(m);
+                            let _ = open_web(m);
                         }
                         ui.label(RichText::new(m.trim_start_matches("https://")).size(12.0).color(pal.dim));
                     });
@@ -1760,12 +1793,12 @@ impl App {
                         let r = bidi_text(ui, &ev.location, font(14.0), pal.accent, 3);
                         let resp = ui.interact(r, Id::unique(("loc", &ev.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                         if resp.on_hover_text("Open in Maps").clicked() {
-                            let url = if ev.location.starts_with("http") {
+                            let url = if is_web_link(&ev.location) {
                                 ev.location.clone()
                             } else {
                                 format!("https://www.google.com/maps/search/?api=1&query={}", auth::enc(&ev.location))
                             };
-                            let _ = open::that_detached(url);
+                            let _ = open_web(&url);
                         }
                     });
                 }
@@ -1801,17 +1834,26 @@ impl App {
                 }
                 let desc = strip_html(&ev.description);
                 if !desc.is_empty() {
+                    let links = find_links(&ev.description);
                     row(ui, icon::TEXT, &mut |ui| {
                         egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                             bidi_text(ui, &desc, font(13.5), pal.text, usize::MAX);
                         });
+                        // links in the description, clickable (the text above may hide them)
+                        for l in &links {
+                            let shown = l.trim_start_matches("https://").trim_start_matches("http://");
+                            let shown = if shown.chars().count() > 48 { format!("{}…", shown.chars().take(47).collect::<String>()) } else { shown.to_string() };
+                            if ui.link(RichText::new(format!("{}  {shown}", icon::OPEN)).size(12.5)).on_hover_text(l).clicked() {
+                                let _ = open_web(l);
+                            }
+                        }
                     });
                 }
                 if !ev.attachments.is_empty() {
                     row(ui, icon::ATTACH, &mut |ui| {
                         for a in &ev.attachments {
                             if ui.link(&a.title).on_hover_text(&a.url).clicked() && !a.url.is_empty() {
-                                let _ = open::that_detached(&a.url);
+                                let _ = open_web(&a.url);
                             }
                         }
                     });
@@ -1924,7 +1966,7 @@ impl App {
             return;
         }
         // an action from the ⋮ menu (edit/duplicate/delete) closes the popup
-        if self.actions.iter().any(|a| matches!(a, Action::Edit(_) | Action::Duplicate(_) | Action::Delete(_))) {
+        if self.actions.iter().any(|a| matches!(a, Action::Edit(_) | Action::Duplicate(_) | Action::ToTask(_) | Action::Delete(_))) {
             keep = false;
             self.apply_actions();
         }

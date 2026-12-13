@@ -1,9 +1,8 @@
-//! Day planner: turns "what I want to do" (activities with hours, priority and a preferred time
-//! of day) into sessions for one or more days, around events already in the calendar.
+//! Day planner: turns a list of things you like to do into sessions for one or more days,
+//! around events already in the calendar. Every day gets a different mix: how often each
+//! activity comes up, how long it runs and in what order are rolled at random (from a seed, so
+//! "Shuffle" gives a new plan and the same seed gives the same plan).
 //! The UI is in `planui.rs`; this file is the pure scheduler plus its saved settings.
-//!
-//! Hours can be per day, a total spread over the range, or "fill" (share whatever is left,
-//! by priority). When there isn't room, lower priorities lose time first.
 
 use crate::config;
 use chrono::{Duration, NaiveDate, NaiveDateTime};
@@ -16,22 +15,30 @@ const SLOT: i64 = 15;
 /// Python Day Planner, so its events are recognized too).
 pub const TAG: &str = "dayplanner";
 
+/// How often an activity comes up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum Mode {
-    /// Hours every day.
+pub enum Often {
     #[default]
-    Day,
-    /// Hours in total over the range.
-    Total,
-    /// Whatever time is left, shared by priority (hours, if set, cap it per day).
-    Fill,
+    Daily,
+    Most,
+    Some,
+    Rare,
 }
 
-impl Mode {
-    pub const ALL: [(Mode, &'static str); 3] = [(Mode::Day, "Per day"), (Mode::Total, "Total"), (Mode::Fill, "Fill free time")];
+impl Often {
+    pub const ALL: [(Often, &'static str); 4] = [(Often::Daily, "Every day"), (Often::Most, "Most days"), (Often::Some, "Some days"), (Often::Rare, "Now and then")];
     pub fn label(self) -> &'static str {
         Self::ALL.iter().find(|m| m.0 == self).map(|m| m.1).unwrap_or("")
+    }
+    /// Share of days it comes up on.
+    fn chance(self) -> f64 {
+        match self {
+            Often::Daily => 1.0,
+            Often::Most => 0.7,
+            Often::Some => 0.4,
+            Often::Rare => 0.2,
+        }
     }
 }
 
@@ -92,20 +99,33 @@ impl Remind {
 #[serde(default)]
 pub struct Activity {
     pub name: String,
+    /// About how long, on a day it comes up.
     pub hours: f64,
-    pub mode: Mode,
-    /// 1 (low) … 5 (top)
-    pub prio: u8,
+    pub often: Often,
     pub when: When,
-    /// Session length in minutes; 0 = the general setting.
-    pub block: u32,
     /// Google event color id "1"…"11".
     pub color: String,
+    /// Optional "pick one of" list, comma separated (e.g. different games): each session is
+    /// one of them, so the days don't all look the same.
+    pub options: String,
+    /// Planner settings from before 0.3 (per day / total / fill); only read, to convert them.
+    #[serde(skip_serializing)]
+    pub(crate) mode: Option<String>,
 }
 
 impl Default for Activity {
     fn default() -> Self {
-        Self { name: String::new(), hours: 1.0, mode: Mode::Day, prio: 3, when: When::Any, block: 0, color: "7".into() }
+        Self { name: String::new(), hours: 1.0, often: Often::Daily, when: When::Any, color: "7".into(), options: String::new(), mode: None }
+    }
+}
+
+impl Activity {
+    pub fn new(name: &str, hours: f64, often: Often, when: When, color: &str) -> Self {
+        Self { name: name.into(), hours, often, when, color: color.into(), ..Default::default() }
+    }
+    /// The "pick one of" entries.
+    pub fn choices(&self) -> Vec<String> {
+        self.options.split([',', '\n', ';']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
     }
 }
 
@@ -119,7 +139,7 @@ pub struct PlanSettings {
     pub day_end: u32,
     /// Most minutes to plan per day.
     pub max_day: u32,
-    /// Default session length (minutes).
+    /// Session length (minutes).
     pub block: u32,
     /// Break between sessions and around events (minutes).
     pub brk: u32,
@@ -132,12 +152,13 @@ pub struct PlanSettings {
     /// Calendar to add to (None = primary).
     pub calendar: Option<String>,
     pub remind: Remind,
+    /// Vary how long each activity runs and the order (off: exactly the hours given).
+    pub vary: bool,
     pub acts: Vec<Activity>,
 }
 
 impl Default for PlanSettings {
     fn default() -> Self {
-        let a = |name: &str, hours, mode, prio, when, block, color: &str| Activity { name: name.into(), hours, mode, prio, when, block, color: color.into() };
         Self {
             days: 1,
             day_start: 9 * 60,
@@ -150,11 +171,12 @@ impl Default for PlanSettings {
             replace: true,
             calendar: None,
             remind: Remind::Start,
+            vary: true,
             acts: vec![
-                a("Study", 3.0, Mode::Day, 5, When::Morning, 0, "9"),
-                a("Exercise", 1.0, Mode::Day, 4, When::Any, 0, "2"),
-                a("Draw", 4.0, Mode::Total, 3, When::Afternoon, 0, "6"),
-                a("Gaming", 0.0, Mode::Fill, 2, When::Evening, 90, "3"),
+                Activity::new("Study", 2.0, Often::Daily, When::Morning, "9"),
+                Activity::new("Exercise", 1.0, Often::Most, When::Any, "2"),
+                Activity::new("Draw", 1.5, Often::Some, When::Afternoon, "6"),
+                Activity::new("Gaming", 1.5, Often::Most, When::Evening, "3"),
             ],
         }
     }
@@ -165,7 +187,31 @@ impl PlanSettings {
         config::data_dir().join("planner.json")
     }
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let mut s: Self = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        s.upgrade();
+        s
+    }
+    /// Converts activities saved by the old planner (per day / total / fill + priority).
+    fn upgrade(&mut self) {
+        let days = self.days.max(1) as f64;
+        for a in &mut self.acts {
+            match a.mode.take().as_deref() {
+                Some("total") => {
+                    a.hours = (a.hours / days).max(0.5);
+                    a.often = Often::Some;
+                }
+                Some("fill") => {
+                    if a.hours <= 0.0 {
+                        a.hours = 1.5;
+                    }
+                    a.often = Often::Most;
+                }
+                _ => {}
+            }
+            if a.hours <= 0.0 {
+                a.hours = 1.0;
+            }
+        }
     }
     pub fn save(&self) {
         if std::env::args().any(|a| a == "--demo") {
@@ -222,38 +268,100 @@ fn r15(m: f64) -> i64 {
     (m / SLOT as f64).round() as i64 * SLOT
 }
 
-struct Act<'a> {
-    i: usize,
-    a: &'a Activity,
-    prio: i64,
-    /// Session length in slots.
-    blk: i64,
+/// Small seeded random numbers (xorshift), so a plan can be rolled again exactly.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    /// 0.0 ≤ x < 1.0
+    fn f(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn range(&mut self, a: f64, b: f64) -> f64 {
+        a + (b - a) * self.f()
+    }
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+    }
+    fn shuffle<T>(&mut self, v: &mut [T]) {
+        for i in (1..v.len()).rev() {
+            let j = self.below(i + 1);
+            v.swap(i, j);
+        }
+    }
 }
 
-/// Builds the schedule. `busy` = local times of events to plan around; slots before `now` are skipped.
-pub fn plan(cfg: &PlanSettings, from: NaiveDate, busy: &[(NaiveDateTime, NaiveDateTime)], now: NaiveDateTime) -> Plan {
+/// A fresh seed for "Shuffle".
+pub fn new_seed() -> u64 {
+    let mut b = [0u8; 8];
+    let _ = getrandom::fill(&mut b);
+    u64::from_le_bytes(b)
+}
+
+/// Which days (of `n`) an activity comes up on.
+fn pick_days(often: Often, n: usize, rng: &mut Rng) -> Vec<bool> {
+    let p = often.chance();
+    if p >= 1.0 {
+        return vec![true; n];
+    }
+    let want = n as f64 * p;
+    if want < 1.0 {
+        // short plans: a coin toss per day (but never on every single day)
+        let mut v: Vec<bool> = (0..n).map(|_| rng.f() < p).collect();
+        if n > 1 && v.iter().all(|x| *x) {
+            v[rng.below(n)] = false;
+        }
+        return v;
+    }
+    // longer plans: about the right number of days, picked at random
+    let k = want.round() as usize;
+    let mut idx: Vec<usize> = (0..n).collect();
+    rng.shuffle(&mut idx);
+    let mut v = vec![false; n];
+    for i in idx.into_iter().take(k) {
+        v[i] = true;
+    }
+    v
+}
+
+/// Builds the schedule. `busy` = local times of events to plan around; slots before `now` are
+/// skipped. The same `seed` gives the same plan.
+pub fn plan(cfg: &PlanSettings, from: NaiveDate, busy: &[(NaiveDateTime, NaiveDateTime)], now: NaiveDateTime, seed: u64) -> Plan {
+    let mut rng = Rng::new(seed);
     let ds = cfg.day_start as i64;
     let de = cfg.end_min();
     let brk = (cfg.brk as i64 + SLOT - 1) / SLOT;
+    let blk = ((cfg.block.max(SLOT as u32) as f64 / SLOT as f64).round() as i64).max(1);
     let n = ((de - ds) / SLOT).max(0) as usize;
-    let lst: Vec<Act> = cfg
-        .acts
+    let ndays = cfg.days.max(1) as usize;
+    let acts: Vec<(usize, &Activity)> = cfg.acts.iter().enumerate().filter(|(_, a)| !a.name.trim().is_empty() && a.hours > 0.0).collect();
+    let on_days: Vec<Vec<bool>> = acts.iter().map(|(_, a)| pick_days(a.often, ndays, &mut rng)).collect();
+    // "pick one of": a shuffled deck per activity, so every option comes up before any repeats
+    let mut decks: Vec<(Vec<String>, usize)> = acts
         .iter()
-        .enumerate()
-        .filter(|(_, a)| !a.name.trim().is_empty())
-        .map(|(i, a)| {
-            let blk = if a.block > 0 { a.block } else { cfg.block.max(SLOT as u32) };
-            Act { i, a, prio: a.prio.clamp(1, 5) as i64, blk: ((blk as f64 / SLOT as f64).round() as i64).max(1) }
+        .map(|(_, a)| {
+            let mut c = a.choices();
+            if cfg.vary {
+                rng.shuffle(&mut c);
+            }
+            (c, 0)
         })
         .collect();
-    let na = cfg.acts.len();
-    let mut total_left: Vec<i64> = cfg.acts.iter().map(|a| (a.hours * 60.0).round() as i64).collect();
-    let mut done = vec![0i64; na];
-    let mut wanted = vec![0i64; na];
     let mut out = Plan { from, ..Default::default() };
+    let mut short: Vec<(i64, i64)> = vec![(0, 0); cfg.acts.len()]; // (wanted, got) for "every day" ones
 
-    for di in 0..cfg.days as i64 {
-        let day = from + Duration::days(di);
+    for di in 0..ndays {
+        let day = from + Duration::days(di as i64);
         let t0 = day.and_hms_opt(0, 0, 0).unwrap_or_default() + Duration::minutes(ds);
         let slot_time = |s: i64| t0 + Duration::minutes(s * SLOT);
         let mut blocked = vec![false; n];
@@ -274,81 +382,65 @@ pub fn plan(cfg: &PlanSettings, from: NaiveDate, busy: &[(NaiveDateTime, NaiveDa
                 blocked[s as usize] = true;
             }
         }
-        let free_min = blocked.iter().filter(|b| !**b).count() as i64 * SLOT;
+        let free = blocked.iter().filter(|b| !**b).count() as i64 * SLOT;
 
-        // ---- how much of each activity today
-        let days_left = cfg.days as i64 - di;
-        let mut demand = vec![0i64; na];
-        for a in &lst {
-            match a.a.mode {
-                Mode::Day => {
-                    demand[a.i] = r15(a.a.hours * 60.0);
-                    wanted[a.i] += demand[a.i];
+        // ---- how much of each activity today (some days fuller than others)
+        let mood = if cfg.vary { rng.range(0.7, 1.3) } else { 1.0 };
+        let mut amount: Vec<i64> = acts
+            .iter()
+            .enumerate()
+            .map(|(k, (_, a))| {
+                if !on_days[k][di] {
+                    return 0;
                 }
-                Mode::Total => {
-                    let tl = total_left[a.i];
-                    let per = ((tl as f64 / days_left as f64 / 30.0).ceil() as i64) * 30;
-                    demand[a.i] = tl.max(0).min(per);
+                let f = if cfg.vary { mood * rng.range(0.6, 1.4) } else { 1.0 };
+                r15(a.hours * 60.0 * f).max(2 * SLOT).min(r15(a.hours * 60.0).max(2 * SLOT) * 2)
+            })
+            .collect();
+        // fit the day: at most `max_day`, and leave room for the breaks
+        let sessions: i64 = amount.iter().map(|m| (m + blk * SLOT - 1) / (blk * SLOT)).sum();
+        let cap = (cfg.max_day as i64).min(free - sessions * brk * SLOT).max(0);
+        let sum: i64 = amount.iter().sum();
+        if sum > cap {
+            let k = cap as f64 / sum as f64;
+            for m in &mut amount {
+                *m = ((*m as f64 * k / SLOT as f64).floor() as i64) * SLOT;
+                if *m < 2 * SLOT {
+                    *m = 0;
                 }
-                Mode::Fill => {}
             }
-        }
-        let fits = |budget: i64, blk_min: i64| -> i64 {
-            if budget <= 0 {
-                return 0;
-            }
-            let unit = blk_min + brk * SLOT;
-            let (full, rem) = (budget / unit, budget % unit);
-            full * blk_min + (rem.min(blk_min) / SLOT) * SLOT
-        };
-        let mut budget = free_min + brk * SLOT;
-        let mut plan_left = cfg.max_day as i64;
-        let mut grant = vec![0i64; na];
-        let mut fixed: Vec<&Act> = lst.iter().filter(|a| a.a.mode != Mode::Fill).collect();
-        fixed.sort_by_key(|a| -a.prio);
-        for a in fixed {
-            let g = demand[a.i].min(plan_left).min(fits(budget, a.blk * SLOT));
-            grant[a.i] = g;
-            plan_left -= g;
-            budget -= g + ((g + a.blk * SLOT - 1) / (a.blk * SLOT)) * brk * SLOT;
-        }
-        let fill: Vec<&Act> = lst.iter().filter(|a| a.a.mode == Mode::Fill).collect();
-        let w_sum = fill.iter().map(|a| a.prio).sum::<i64>().max(1);
-        let pool = plan_left.min(budget.max(0));
-        for a in fill {
-            let mut g = ((pool as f64 * a.prio as f64 / w_sum as f64 / SLOT as f64) as i64) * SLOT;
-            if a.a.hours > 0.0 {
-                g = g.min(r15(a.a.hours * 60.0)); // hours on a Fill row = cap
-            }
-            grant[a.i] = g.min(fits(budget, a.blk * SLOT));
         }
 
-        // ---- split into sessions, interleave round-robin by priority
-        let mut queues: Vec<std::collections::VecDeque<(usize, i64)>> = vec![];
-        for (k, a) in lst.iter().enumerate() {
-            let mut q: Vec<(usize, i64)> = vec![];
-            let mut left = grant[a.i] / SLOT;
-            while left > 0 {
-                let ln = a.blk.min(left);
-                q.push((k, ln));
-                left -= ln;
-            }
-            if q.len() > 1 && q[q.len() - 1].1 < 2 {
-                // no 15-minute crumbs
-                let last = q.pop().map_or(0, |x| x.1);
-                if let Some(prev) = q.last_mut() {
-                    prev.1 += last;
+        // ---- split into sessions and mix them
+        let mut queues: Vec<std::collections::VecDeque<i64>> = amount
+            .iter()
+            .map(|m| {
+                let mut q = vec![];
+                let mut left = m / SLOT;
+                while left > 0 {
+                    let ln = blk.min(left);
+                    q.push(ln);
+                    left -= ln;
                 }
-            }
-            queues.push(q.into());
-        }
-        let mut order = vec![];
+                if q.len() > 1 && q[q.len() - 1] < 2 {
+                    // no 15-minute crumbs
+                    let last = q.pop().unwrap_or(0);
+                    if let Some(prev) = q.last_mut() {
+                        *prev += last;
+                    }
+                }
+                q.into()
+            })
+            .collect();
+        let mut order: Vec<(usize, i64)> = vec![];
         while queues.iter().any(|q| !q.is_empty()) {
             let mut idx: Vec<usize> = (0..queues.len()).filter(|i| !queues[*i].is_empty()).collect();
-            idx.sort_by_key(|i| -lst[queues[*i][0].0].prio);
+            if cfg.vary {
+                rng.shuffle(&mut idx);
+            }
             for i in idx {
-                if let Some(x) = queues[i].pop_front() {
-                    order.push(x);
+                if let Some(ln) = queues[i].pop_front() {
+                    order.push((i, ln));
                 }
             }
         }
@@ -389,7 +481,7 @@ pub fn plan(cfg: &PlanSettings, from: NaiveDate, busy: &[(NaiveDateTime, NaiveDa
             let mut l = ln;
             let s = loop {
                 // shrink the session if it doesn't fit anywhere
-                let mut s = find(&blocked, l, lst[k].a.when.window());
+                let mut s = find(&blocked, l, acts[k].1.when.window());
                 if s < 0 {
                     s = find(&blocked, l, When::Any.window());
                 }
@@ -411,34 +503,47 @@ pub fn plan(cfg: &PlanSettings, from: NaiveDate, busy: &[(NaiveDateTime, NaiveDa
         for p in placed {
             // join back-to-back sessions of the same activity (break = 0)
             match merged.last_mut() {
-                Some(m) if m.0 == p.0 && m.1 + m.2 == p.1 => m.2 += p.2,
+                Some(m) if m.0 == p.0 && m.1 + m.2 == p.1 && decks[p.0].0.is_empty() => m.2 += p.2,
                 _ => merged.push(p),
             }
         }
+        let mut got = vec![0i64; acts.len()];
         for (k, s, ln) in merged {
-            let a = &lst[k];
-            done[a.i] += ln * SLOT;
-            if a.a.mode == Mode::Total {
-                total_left[a.i] -= ln * SLOT;
+            let (i, a) = acts[k];
+            got[k] += ln * SLOT;
+            let (deck, next) = &mut decks[k];
+            let title = if deck.is_empty() {
+                a.name.trim().to_string()
+            } else {
+                if *next >= deck.len() {
+                    // went through them all: shuffle again (without repeating the last one first)
+                    let last = deck.last().cloned();
+                    if cfg.vary {
+                        rng.shuffle(deck);
+                        if deck.len() > 1 && deck.first() == last.as_ref() {
+                            deck.swap(0, 1);
+                        }
+                    }
+                    *next = 0;
+                }
+                *next += 1;
+                deck[*next - 1].clone()
+            };
+            out.sessions.push(Session { act: i, title, color: a.color.clone(), start: slot_time(s), end: slot_time(s + ln) });
+        }
+        for (k, (i, a)) in acts.iter().enumerate() {
+            if a.often == Often::Daily && !cfg.vary {
+                short[*i].0 += r15(a.hours * 60.0);
+                short[*i].1 += got[k];
             }
-            out.sessions.push(Session {
-                act: a.i,
-                title: a.a.name.trim().to_string(),
-                color: a.a.color.clone(),
-                start: slot_time(s),
-                end: slot_time(s + ln),
-            });
         }
         out.days.push(DayPlan { day, start: t0, end: slot_time(ni), busy: day_busy });
     }
 
-    for a in &lst {
-        let name = a.a.name.trim();
-        if a.a.mode == Mode::Day && done[a.i] < wanted[a.i] {
-            out.notes.push(format!("{name}: fit {} of {} requested.", fmt_h(done[a.i]), fmt_h(wanted[a.i])));
-        }
-        if a.a.mode == Mode::Total && total_left[a.i] > 0 {
-            out.notes.push(format!("{name}: fit {} of {} total.", fmt_h(done[a.i]), fmt_h((a.a.hours * 60.0).round() as i64)));
+    for (i, a) in cfg.acts.iter().enumerate() {
+        let (want, got) = short[i];
+        if got < want {
+            out.notes.push(format!("{}: fit {} of {}.", a.name.trim(), fmt_h(got), fmt_h(want)));
         }
     }
     if out.sessions.is_empty() {
@@ -451,39 +556,72 @@ pub fn plan(cfg: &PlanSettings, from: NaiveDate, busy: &[(NaiveDateTime, NaiveDa
 mod tests {
     use super::*;
 
-    /// Same inputs as the Python Day Planner; the expected lists are its output.
-    #[test]
-    fn matches_python_planner() {
-        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
-        let t = |day, h, m| d(12, day).and_hms_opt(h, m, 0).unwrap();
-        let busy = [(t(8, 13, 0), t(8, 14, 0)), (t(9, 18, 30), t(9, 20, 0))];
-        let fmt = |p: &Plan| -> Vec<String> {
-            p.sessions.iter().map(|s| format!("{} {} {}", s.title, s.start.format("%m-%d %H:%M"), s.end.format("%H:%M"))).collect()
-        };
-        let mut cfg = PlanSettings { days: 3, ..Default::default() };
-        let p = plan(&cfg, d(12, 8), &busy, t(8, 10, 7));
-        let want = [
-            "Study 12-08 10:15 11:15", "Exercise 12-08 11:30 12:30", "Draw 12-08 14:15 15:15", "Study 12-08 15:30 16:30",
-            "Gaming 12-08 17:00 18:30", "Draw 12-08 18:45 19:15", "Gaming 12-08 19:30 20:30", "Study 12-08 20:45 21:45",
-            "Study 12-09 09:00 10:00", "Exercise 12-09 10:15 11:15", "Draw 12-09 12:00 13:00", "Study 12-09 13:15 14:15",
-            "Draw 12-09 14:30 15:00", "Study 12-09 15:15 16:15", "Gaming 12-09 17:00 18:00", "Gaming 12-09 20:15 21:45",
-            "Study 12-10 09:00 10:00", "Exercise 12-10 10:15 11:15", "Draw 12-10 12:00 13:00", "Study 12-10 13:15 14:15",
-            "Study 12-10 14:30 15:30", "Gaming 12-10 17:00 18:30", "Gaming 12-10 18:45 20:15",
-        ];
-        assert_eq!(fmt(&p), want);
-        assert!(p.notes.is_empty());
+    fn d(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+    }
+    fn t(day: u32, h: u32, m: u32) -> NaiveDateTime {
+        d(day).and_hms_opt(h, m, 0).unwrap()
+    }
 
-        cfg.spread = true;
-        let p = plan(&cfg, d(12, 8), &busy, t(8, 10, 7));
-        let want = [
-            "Study 12-08 11:00 12:00", "Draw 12-08 12:15 12:45", "Study 12-08 14:15 15:15", "Draw 12-08 15:30 16:30",
-            "Study 12-08 16:45 17:45", "Exercise 12-08 18:00 19:00", "Gaming 12-08 20:15 21:45", "Gaming 12-08 22:00 23:00",
-            "Study 12-09 09:00 09:30", "Study 12-09 09:45 10:45", "Study 12-09 11:45 12:45", "Draw 12-09 13:30 14:00",
-            "Exercise 12-09 15:00 16:00", "Draw 12-09 16:45 17:45", "Gaming 12-09 20:45 22:15", "Gaming 12-09 22:30 23:00",
-            "Study 12-10 09:45 10:45", "Study 12-10 11:45 12:45", "Study 12-10 13:00 14:00", "Draw 12-10 14:30 15:30",
-            "Gaming 12-10 15:45 17:15", "Exercise 12-10 17:30 18:30", "Gaming 12-10 20:00 21:30",
-        ];
-        assert_eq!(fmt(&p), want);
-        assert_eq!(p.notes, vec!["Study: fit 8h 30m of 9h requested.".to_string()]);
+    #[test]
+    fn plans_fit_and_differ() {
+        let busy = [(t(8, 13, 0), t(8, 14, 0)), (t(9, 18, 30), t(9, 20, 0))];
+        let mut cfg = PlanSettings { days: 7, ..Default::default() };
+        cfg.acts[3].options = "Racing, Puzzle, Shooter".into();
+        let p = plan(&cfg, d(8), &busy, t(8, 10, 7), 42);
+        // same seed, same plan; another seed, another plan
+        assert_eq!(p.sessions, plan(&cfg, d(8), &busy, t(8, 10, 7), 42).sessions);
+        assert_ne!(p.sessions, plan(&cfg, d(8), &busy, t(8, 10, 7), 43).sessions);
+        let mut s = p.sessions.clone();
+        s.sort_by_key(|x| x.start);
+        for w in s.windows(2) {
+            assert!(w[0].end <= w[1].start, "overlap: {:?}", w);
+        }
+        for x in &s {
+            assert!(x.start >= t(8, 10, 7));
+            assert!(busy.iter().all(|(a, b)| x.end <= *a || x.start >= *b), "over an event: {x:?}");
+            let day_start = x.start.date().and_hms_opt(9, 0, 0).unwrap();
+            assert!(x.start >= day_start && x.end <= day_start + Duration::hours(14));
+        }
+        // "every day" ones come up every day; the others don't
+        for di in 0..7 {
+            let day = d(8 + di);
+            let on = |act| s.iter().any(|x| x.act == act && x.start.date() == day);
+            assert!(on(0), "Study missing on {day}");
+            let total: i64 = s.iter().filter(|x| x.start.date() == day).map(|x| (x.end - x.start).num_minutes()).sum();
+            assert!(total <= cfg.max_day as i64);
+        }
+        let draw_days = (0..7).filter(|di| s.iter().any(|x| x.act == 2 && x.start.date() == d(8 + di))).count();
+        assert!(draw_days > 0 && draw_days < 7, "Draw on {draw_days} days");
+        // games: every option shows up, titles come from the list
+        let games: Vec<&str> = s.iter().filter(|x| x.act == 3).map(|x| x.title.as_str()).collect();
+        for g in ["Racing", "Puzzle", "Shooter"] {
+            assert!(games.contains(&g), "{g} never planned: {games:?}");
+        }
+        assert!(games.iter().all(|g| ["Racing", "Puzzle", "Shooter"].contains(g)));
+    }
+
+    #[test]
+    fn exact_when_not_varied() {
+        let cfg = PlanSettings {
+            days: 2,
+            vary: false,
+            acts: vec![Activity::new("Study", 2.0, Often::Daily, When::Any, "9"), Activity::new("Read", 1.0, Often::Daily, When::Any, "5")],
+            ..Default::default()
+        };
+        let p = plan(&cfg, d(8), &[], t(1, 0, 0), 1);
+        let mins = |act| p.sessions.iter().filter(|x| x.act == act).map(|x| (x.end - x.start).num_minutes()).sum::<i64>();
+        assert_eq!((mins(0), mins(1)), (240, 120));
+        assert!(p.notes.is_empty());
+    }
+
+    #[test]
+    fn old_settings_convert() {
+        let json = r#"{"days":2,"acts":[{"name":"Draw","hours":4.0,"mode":"total","prio":3},{"name":"Gaming","hours":0.0,"mode":"fill"}]}"#;
+        let mut s: PlanSettings = serde_json::from_str(json).unwrap();
+        s.upgrade();
+        assert_eq!((s.acts[0].hours, s.acts[0].often), (2.0, Often::Some));
+        assert_eq!((s.acts[1].hours, s.acts[1].often), (1.5, Often::Most));
+        assert!(!serde_json::to_string(&s).unwrap().contains("mode"));
     }
 }

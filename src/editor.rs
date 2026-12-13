@@ -8,7 +8,7 @@ use crate::model::*;
 use crate::recur::{self, End, Freq, Rule};
 use crate::theme::{self, bold, icon};
 use crate::views;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use egui::{self, Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, Key, Layout, Margin, RichText, Sense, Stroke, TextEdit, vec2};
 use serde_json::{Value, json};
 
@@ -67,6 +67,12 @@ pub struct Editor {
     pub task_target: Option<crate::taskui::TaskTarget>,
     /// Editing a Google task: take it out of Google Tasks until its date and time.
     pub task_hide: bool,
+    /// "Convert to task": the event this task is made from.
+    pub convert_from: Option<Event>,
+    /// Remove that event once the task is saved.
+    pub convert_remove: bool,
+    /// Days the converted series skipped (its EXDATEs): the task skips them too.
+    pub task_skip: Vec<NaiveDate>,
 }
 
 impl Editor {
@@ -180,6 +186,9 @@ impl App {
             task_list: self.default_task_list(),
             task_target: None,
             task_hide: false,
+            convert_from: None,
+            convert_remove: false,
+            task_skip: vec![],
         }
     }
 
@@ -284,7 +293,17 @@ impl App {
     /// Validates the editor and sends it. Returns false if the editor should stay open.
     pub fn save_editor(&mut self, ed: &mut Editor) -> bool {
         if ed.task {
-            return self.save_task(ed);
+            if ed.rule_loading {
+                ed.error = Some("Still loading the repeat settings…".into());
+                return false;
+            }
+            let ok = self.save_task(ed);
+            if ok {
+                if let Some(ev) = ed.convert_from.take() {
+                    self.finish_convert(ev, ed.convert_remove, ed.rule.is_some());
+                }
+            }
+            return ok;
         }
         if ed.uploading > 0 {
             ed.error = Some("Wait for the attachment to finish uploading.".into());
@@ -446,9 +465,13 @@ impl App {
         let Some(mut ed) = self.editor.take() else { return };
         // series rule arrived?
         if ed.rule_loading {
-            if let Some(o) = &ed.orig {
+            if let Some(o) = ed.orig.as_ref().or(ed.convert_from.as_ref()) {
                 if let Some(m) = o.recurring_event_id.as_ref().and_then(|s| self.masters.get(&(o.cal_id.clone(), s.clone()))) {
-                    fill_rule(&mut ed, &m.clone());
+                    if ed.task {
+                        fill_rule_for_task(&mut ed, &m.clone());
+                    } else {
+                        fill_rule(&mut ed, &m.clone());
+                    }
                     ed.rule_loading = false;
                 } else if o.recurring_event_id.as_ref().is_some_and(|s| !self.master_pending.contains(&(o.cal_id.clone(), s.clone()))) {
                     // fetch failed: treat the rule as unknown but unchanged
@@ -476,7 +499,9 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(w);
                 ui.horizontal(|ui| {
-                    if ed.key.is_none() {
+                    if ed.convert_from.is_some() {
+                        ui.label(RichText::new("Convert to task").size(13.0).color(pal.dim));
+                    } else if ed.key.is_none() {
                         // Google Calendar's "Event | Task" switch
                         for (task, label) in [(false, "Event"), (true, "Task")] {
                             let sel = ed.task == task;
@@ -681,7 +706,7 @@ impl App {
             if let (Some(m), false) = (&ed.meet, ed.remove_meet) {
                 let b = Button::new(RichText::new("Join with Google Meet").color(pal.on_accent)).fill(pal.accent).corner_radius(CornerRadius::same(16));
                 if ui.add(b).on_hover_text(m.as_str()).clicked() {
-                    let _ = open::that_detached(m);
+                    let _ = crate::model::open_web(m);
                 }
                 if ui.small_button("Remove").on_hover_text("Remove the Meet link").clicked() {
                     ed.remove_meet = true;
@@ -1113,6 +1138,48 @@ pub fn fill_rule(ed: &mut Editor, master: &Value) {
     ed.rule_loading = false;
 }
 
+/// The repeat of a series, for a task made from it (starting at the converted occurrence).
+/// A "N times" end counts from the series' first date, so it becomes the series' last date.
+pub fn task_rule(master: &Value) -> Option<Rule> {
+    let mut r = master_lines(master).iter().find(|l| l.starts_with("RRULE:")).and_then(|l| Rule::parse(l))?;
+    let first = master["start"]["date"].as_str().or_else(|| master["start"]["dateTime"].as_str()).and_then(|s| NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok());
+    if let (End::Count(_), Some(first)) = (&r.end, first) {
+        if let Some(last) = r.occurrences(first, first, first + Duration::days(366 * 30)).last().copied() {
+            r.end = End::Until(last);
+        }
+    }
+    Some(r)
+}
+
+/// The days a series skips (`EXDATE` lines), as local dates.
+pub fn skipped_days(master: &Value) -> Vec<NaiveDate> {
+    let mut out = vec![];
+    for l in master_lines(master).iter().filter(|l| l.starts_with("EXDATE")) {
+        let Some((_, vals)) = l.split_once(':') else { continue };
+        for v in vals.split(',') {
+            let v = v.trim();
+            let d = if let Some(utc) = v.strip_suffix('Z') {
+                chrono::NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%S").ok().map(|t| Utc.from_utc_datetime(&t).with_timezone(&Local).date_naive())
+            } else {
+                v.get(..8).and_then(|s| NaiveDate::parse_from_str(s, "%Y%m%d").ok())
+            };
+            out.extend(d);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn fill_rule_for_task(ed: &mut Editor, master: &Value) {
+    ed.task_skip = skipped_days(master);
+    ed.rule = task_rule(master);
+    ed.orig_rule = None;
+    ed.other_rec.clear();
+    ed.custom = ed.rule.as_ref().is_some_and(|r| !recur::presets(ed.sd).contains(r));
+    ed.rule_loading = false;
+}
+
 pub fn strip_nulls(mut v: Value) -> Value {
     if let Some(o) = v.as_object_mut() {
         o.retain(|_, x| !x.is_null());
@@ -1125,3 +1192,26 @@ pub fn strip_nulls(mut v: Value) -> Value {
     v
 }
 
+
+#[cfg(test)]
+mod convert_tests {
+    use super::*;
+
+    #[test]
+    fn task_from_series_keeps_the_end() {
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        // weekly on Wednesdays, 4 times from Dec 2: Dec 2, 9, 16, 23
+        let master = json!({ "start": { "dateTime": "2026-12-02T09:00:00+02:00" }, "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=WE;COUNT=4", "EXDATE:20261216T070000Z"] });
+        let r = task_rule(&master).unwrap();
+        assert_eq!(r.end, End::Until(d(12, 23)));
+        // converted at Dec 9: the task repeats Dec 9, 16, 23 and then stops
+        assert_eq!(r.occurrences(d(12, 9), d(12, 1), d(12, 31)), vec![d(12, 9), d(12, 16), d(12, 23)]);
+        // a rule from Google with a UTC end time comes back as a plain date for the task
+        let master = json!({ "start": { "date": "2026-12-01" }, "recurrence": ["RRULE:FREQ=DAILY;UNTIL=20261210T215959Z"] });
+        assert!(task_rule(&master).unwrap().to_rrule(true).contains("UNTIL=20261210"));
+        assert!(task_rule(&json!({ "recurrence": [] })).is_none());
+        // skipped days, in the formats Google uses
+        let master = json!({ "recurrence": ["RRULE:FREQ=DAILY", "EXDATE;TZID=Asia/Jerusalem:20261216T093000,20261218T093000", "EXDATE;VALUE=DATE:20261220"] });
+        assert_eq!(skipped_days(&master), vec![d(12, 16), d(12, 18), d(12, 20)]);
+    }
+}

@@ -6,7 +6,7 @@ use crate::auth;
 use crate::bidi;
 use crate::editor::time_combo;
 use crate::model::*;
-use crate::planner::{self, Activity, Mode, Plan, PlanSettings, When};
+use crate::planner::{self, Activity, Often, Plan, PlanSettings, When};
 use crate::theme::{bold, font, icon};
 use chrono::{Duration, Local, NaiveDate, Utc};
 use chrono::Timelike;
@@ -20,8 +20,6 @@ pub struct PlanUi {
     pub result: Option<Plan>,
     pub working: bool,
 }
-
-const PRIOS: [(u8, &str); 5] = [(5, "5 · Top"), (4, "4"), (3, "3 · Normal"), (2, "2"), (1, "1 · Low")];
 
 fn color_dot(ui: &mut egui::Ui, id: &str, size: f32) {
     let c = event_color(id).unwrap_or(egui::Color32::GRAY);
@@ -56,8 +54,9 @@ impl App {
         p.cfg.save();
         let (cfg, from) = (p.cfg.clone(), p.from);
         let now = Local::now().naive_local();
+        let seed = planner::new_seed();
         if !cfg.avoid {
-            p.result = Some(planner::plan(&cfg, from, &[], now));
+            p.result = Some(planner::plan(&cfg, from, &[], now, seed));
             return;
         }
         let (start, end) = Self::plan_bounds(&cfg, from);
@@ -70,7 +69,7 @@ impl App {
                 .map(|e| (e.start.naive_local(), e.end.naive_local()))
                 .collect();
             if let Some(p) = self.planner.as_mut() {
-                p.result = Some(planner::plan(&cfg, from, &busy, now));
+                p.result = Some(planner::plan(&cfg, from, &busy, now, seed));
             }
             return;
         }
@@ -97,7 +96,7 @@ impl App {
                     Err(_) => {} // e.g. a subscribed calendar that went away
                 }
             }
-            Msg::Planned(Ok(planner::plan(&cfg, from, &busy, now)))
+            Msg::Planned(Ok(planner::plan(&cfg, from, &busy, now, seed)))
         });
     }
 
@@ -258,7 +257,7 @@ impl App {
             });
         });
         ui.label(
-            RichText::new("Say what you want to do and for how long. It fits the sessions around your events, then adds them to your calendar.")
+            RichText::new("List what you like to do. Every day gets a different mix, fitted around your events. Shuffle until you like it, then add it to your calendar.")
                 .size(12.0)
                 .color(pal.dim),
         );
@@ -289,79 +288,20 @@ impl App {
                 ui.label("to");
                 time_combo(ui, "plan_de", &mut c.day_end, None, h24);
             });
-            ui.horizontal(|ui| {
-                ui.label("At most");
-                let mut hours = c.max_day as f64 / 60.0;
-                if ui.add(DragValue::new(&mut hours).range(0.5..=24.0).speed(0.25).fixed_decimals(1).suffix(" h")).changed() {
-                    c.max_day = ((hours * 4.0).round() * 15.0) as u32;
-                }
-                ui.label("a day.  Sessions of");
-                ui.add(DragValue::new(&mut c.block).range(15..=240).speed(1.0).suffix(" min"));
-                ui.label("with");
-                ui.add(DragValue::new(&mut c.brk).range(0..=60).speed(1.0).suffix(" min"));
-                ui.label("breaks.");
-                ComboBox::from_id_salt("plan_layout").selected_text(if c.spread { "Spread out" } else { "Packed early" }).width(110.0).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut c.spread, false, "Packed early");
-                    ui.selectable_value(&mut c.spread, true, "Spread out");
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut c.avoid, "Plan around my events");
-                ui.checkbox(&mut c.replace, "Replace what I planned before")
-                    .on_hover_text("Deletes upcoming events this planner added in the same days, so planning again doesn't make duplicates");
-                ui.add_space(10.0);
-                ui.label("Notify me:");
-                ComboBox::from_id_salt("plan_remind").selected_text(c.remind.label()).width(130.0).show_ui(ui, |ui| {
-                    for (r, l) in planner::Remind::ALL {
-                        ui.selectable_value(&mut c.remind, r, l);
-                    }
-                });
-            });
             ui.add_space(10.0);
 
             // ---- activities
             ui.label(RichText::new("What").font(bold(14.0)));
             let mut remove = None;
-            egui::ScrollArea::vertical().id_salt("plan_acts_scroll").max_height(210.0).auto_shrink([false, true]).show(ui, |ui| {
-            egui::Grid::new("plan_acts").num_columns(8).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
-                for h in ["Activity", "Hours", "", "Priority", "Best time", "Session", "Color", ""] {
-                    ui.label(RichText::new(h).size(12.0).color(pal.dim));
-                }
-                ui.end_row();
+            egui::ScrollArea::vertical().id_salt("plan_acts_scroll").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
                 for (i, a) in c.acts.iter_mut().enumerate() {
-                    ui.allocate_ui_with_layout(vec2(190.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.set_min_width(190.0);
-                        bidi::text_edit(ui, &mut a.name, font(14.0), false, &format!("plan_name{i}"), |t| t.desired_width(190.0).hint_text("e.g. Study"));
-                    });
-                    ui.add(DragValue::new(&mut a.hours).range(0.0..=200.0).speed(0.25).fixed_decimals(2).suffix(" h"))
-                        .on_hover_text(if a.mode == Mode::Fill { "Most per day (0 = no limit)" } else { "Hours" });
-                    ComboBox::from_id_salt(("plan_mode", i)).selected_text(a.mode.label()).width(110.0).show_ui(ui, |ui| {
-                        for (m, l) in Mode::ALL {
-                            ui.selectable_value(&mut a.mode, m, l);
-                        }
-                    });
-                    let pl = PRIOS.iter().find(|x| x.0 == a.prio).map_or("3", |x| x.1);
-                    ComboBox::from_id_salt(("plan_prio", i)).selected_text(pl).width(84.0).show_ui(ui, |ui| {
-                        for (v, l) in PRIOS {
-                            ui.selectable_value(&mut a.prio, v, l);
-                        }
-                    });
-                    ComboBox::from_id_salt(("plan_when", i)).selected_text(a.when.label()).width(90.0).show_ui(ui, |ui| {
-                        for (w, l) in When::ALL {
-                            ui.selectable_value(&mut a.when, w, l);
-                        }
-                    });
-                    ui.add(
-                        DragValue::new(&mut a.block)
-                            .range(0..=240)
-                            .speed(1.0)
-                            .custom_formatter(|v, _| if v < 1.0 { "default".into() } else { format!("{v:.0} min") })
-                            .custom_parser(|s| s.trim().trim_end_matches("min").trim().parse::<f64>().ok().or(Some(0.0))),
-                    );
                     ui.horizontal(|ui| {
-                        color_dot(ui, &a.color, 14.0);
+                        // color
                         let name = EVENT_COLORS.iter().find(|x| x.0 == a.color).map_or("?", |x| x.1);
-                        ComboBox::from_id_salt(("plan_color", i)).selected_text(name).width(86.0).show_ui(ui, |ui| {
+                        let dot = event_color(&a.color).unwrap_or(egui::Color32::GRAY);
+                        ComboBox::from_id_salt(("plan_color", i)).selected_text("").width(14.0).icon(move |ui, rect, _, _| {
+                            ui.painter().circle_filled(rect.center(), 7.0, dot);
+                        }).show_ui(ui, |ui| {
                             for (id, name, col) in EVENT_COLORS {
                                 ui.horizontal(|ui| {
                                     let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
@@ -369,34 +309,97 @@ impl App {
                                     ui.selectable_value(&mut a.color, id.to_string(), name);
                                 });
                             }
+                        }).response.on_hover_text(format!("Color: {name}"));
+                        ui.allocate_ui_with_layout(vec2(210.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_width(210.0);
+                            bidi::text_edit(ui, &mut a.name, font(14.0), false, &format!("plan_name{i}"), |t| t.desired_width(210.0).hint_text("e.g. Gaming"));
                         });
+                        ui.label("about");
+                        ui.add(DragValue::new(&mut a.hours).range(0.25..=16.0).speed(0.25).fixed_decimals(2).custom_formatter(|v, _| planner::fmt_h((v * 60.0).round() as i64)).custom_parser(|t| {
+                            let t = t.trim().trim_end_matches('h').trim();
+                            t.parse::<f64>().ok()
+                        }));
+                        ComboBox::from_id_salt(("plan_often", i)).selected_text(a.often.label()).width(110.0).show_ui(ui, |ui| {
+                            for (o, l) in Often::ALL {
+                                ui.selectable_value(&mut a.often, o, l);
+                            }
+                        });
+                        ComboBox::from_id_salt(("plan_when", i)).selected_text(a.when.label()).width(96.0).show_ui(ui, |ui| {
+                            for (w, l) in When::ALL {
+                                ui.selectable_value(&mut a.when, w, l);
+                            }
+                        });
+                        if ui.small_button(icon::DELETE).on_hover_text("Remove").clicked() {
+                            remove = Some(i);
+                        }
                     });
-                    if ui.small_button(icon::DELETE).on_hover_text("Remove").clicked() {
-                        remove = Some(i);
-                    }
-                    ui.end_row();
+                    // "pick one of" list: hidden behind a link until it's used
+                    let open_id = ui.make_persistent_id(("plan_opts_open", i));
+                    let open = !a.options.trim().is_empty() || ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+                    ui.horizontal(|ui| {
+                        ui.add_space(34.0);
+                        if open {
+                            ui.label(RichText::new("Pick one of").size(12.0).color(pal.dim));
+                            bidi::text_edit(ui, &mut a.options, font(13.0), false, &format!("plan_opts{i}"), |t| {
+                                t.desired_width(380.0).hint_text("e.g. different games: Game A, Game B, Game C")
+                            });
+                        } else if ui
+                            .add(egui::Label::new(RichText::new("+ Pick one of a few (e.g. different games)").size(12.0).color(pal.dim)).sense(Sense::click()))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Each session will be one of them, so the days don't all look the same")
+                            .clicked()
+                        {
+                            ui.data_mut(|d| d.insert_temp(open_id, true));
+                        }
+                    });
+                    ui.add_space(4.0);
                 }
-            });
             });
             if let Some(i) = remove {
                 c.acts.remove(i);
             }
-            ui.horizontal(|ui| {
-                if ui.button(format!("{}  Add activity", icon::ADD)).clicked() {
-                    let used: Vec<String> = c.acts.iter().map(|a| a.color.clone()).collect();
-                    let color = EVENT_COLORS.iter().map(|x| x.0.to_string()).find(|x| !used.contains(x)).unwrap_or_else(|| "7".into());
-                    c.acts.push(Activity { color, ..Default::default() });
-                }
-                ui.label(
-                    RichText::new("Per day: every day.  Total: spread over the days.  Fill free time: shares what's left, by priority.")
-                        .size(11.5)
-                        .color(pal.dim),
-                );
+            if ui.button(format!("{}  Add activity", icon::ADD)).clicked() {
+                let used: Vec<String> = c.acts.iter().map(|a| a.color.clone()).collect();
+                let color = EVENT_COLORS.iter().map(|x| x.0.to_string()).find(|x| !used.contains(x)).unwrap_or_else(|| "7".into());
+                c.acts.push(Activity { color, ..Activity::new("", 1.0, Often::Daily, When::Any, "7") });
+            }
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new("More settings").id_salt("plan_more").show(ui, |ui| {
+                ui.checkbox(&mut c.vary, "Make each day different")
+                    .on_hover_text("Varies how long each activity runs and the order. Off: exactly the hours given, in the same order");
+                ui.horizontal(|ui| {
+                    ui.label("At most");
+                    let mut hours = c.max_day as f64 / 60.0;
+                    if ui.add(DragValue::new(&mut hours).range(0.5..=24.0).speed(0.25).fixed_decimals(1).suffix(" h")).changed() {
+                        c.max_day = ((hours * 4.0).round() * 15.0) as u32;
+                    }
+                    ui.label("a day.  Sessions of");
+                    ui.add(DragValue::new(&mut c.block).range(15..=240).speed(1.0).suffix(" min"));
+                    ui.label("with");
+                    ui.add(DragValue::new(&mut c.brk).range(0..=60).speed(1.0).suffix(" min"));
+                    ui.label("breaks.");
+                    ComboBox::from_id_salt("plan_layout").selected_text(if c.spread { "Spread out" } else { "Packed early" }).width(110.0).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut c.spread, false, "Packed early");
+                        ui.selectable_value(&mut c.spread, true, "Spread out");
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut c.avoid, "Plan around my events");
+                    ui.checkbox(&mut c.replace, "Replace what I planned before")
+                        .on_hover_text("Deletes upcoming events this planner added in the same days, so planning again doesn't make duplicates");
+                    ui.add_space(10.0);
+                    ui.label("Notify me:");
+                    ComboBox::from_id_salt("plan_remind").selected_text(c.remind.label()).width(130.0).show_ui(ui, |ui| {
+                        for (r, l) in planner::Remind::ALL {
+                            ui.selectable_value(&mut c.remind, r, l);
+                        }
+                    });
+                });
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let can = c.acts.iter().any(|a| !a.name.trim().is_empty()) && !p.working;
-                let label = if p.result.is_some() { "Generate again" } else { "Generate schedule" };
+                let label = if p.result.is_some() { "Shuffle" } else { "Make a plan" };
                 if ui.add_enabled(can, Button::new(RichText::new(label).color(pal.on_accent)).fill(pal.accent).corner_radius(CornerRadius::same(16)).min_size(vec2(150.0, 32.0))).clicked() {
                     generate = true;
                 }

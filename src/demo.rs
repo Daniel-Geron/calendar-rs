@@ -29,7 +29,13 @@ pub fn fill(app: &mut App) {
             id: format!("demo{n}"),
             cal_id: cal.into(),
             title: title.into(),
-            description: if title.contains("Standup") { "Daily sync.\nAgenda: blockers, plans.".into() } else { String::new() },
+            description: if title.contains("Standup") {
+                "Daily sync.\nAgenda: blockers, plans.".into()
+            } else if title.contains("1:1") {
+                "Notes in the <a href=\"https://docs.google.com/document/d/demo\">shared doc</a>.<br>Feedback form: https://forms.gle/demo".into()
+            } else {
+                String::new()
+            },
             location: loc.into(),
             color_id: None,
             link: None,
@@ -96,6 +102,10 @@ pub fn fill(app: &mut App) {
         ..Default::default()
     };
     app.gtasks = vec![gt("a", "Call the bank", 0, false), gt("b", "Return library books", -1, true)];
+    // tasks without a date (listed in the sidebar)
+    for (id, title) in [("u1", t("לקנות מתנה לדנה", "Buy a gift for Dana")), ("u2", "Renew passport")] {
+        app.gtasks.push(GTask { id: id.into(), list: "l1".into(), title: title.into(), ..Default::default() });
+    }
     app.schedule = vec![
         SchedTask {
             id: "s1".into(),
@@ -120,6 +130,11 @@ pub fn fill(app: &mut App) {
         crate::tasks::series_key("l1", t("לשלם חשבון חשמל", "Pay the electric bill")),
         crate::tasks::TaskMeta { minute: Some(8 * 60 + 15), rrule: Some("RRULE:FREQ=WEEKLY;BYDAY=SU,TU,FR".into()), start: Some(today - Duration::days(1)) },
     );
+    // the standup series' rule (Mon-Fri), as Google would return it
+    if let Some(ev) = app.buckets.values().flatten().filter(|e| e.recurring_event_id.as_deref() == Some("standup")).min_by_key(|e| e.start).cloned() {
+        let master = serde_json::json!({ "start": { "dateTime": ev.start.to_rfc3339() }, "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"] });
+        app.masters.insert((ev.cal_id.clone(), "standup".into()), master);
+    }
     app.ensure_tasks_calendar();
     app.rebuild_tasks();
     // `GCAL_DEMO_SHOT=planner|popup` opens that part of the UI (for README screenshots).
@@ -128,6 +143,9 @@ pub fn fill(app: &mut App) {
             app.open_planner();
             if let Some(p) = app.planner.as_mut() {
                 p.cfg.days = 3;
+                if let Some(g) = p.cfg.acts.iter_mut().find(|a| a.name == "Gaming") {
+                    g.options = "Racing, Puzzle, Strategy".into();
+                }
             }
             app.generate_plan();
         }

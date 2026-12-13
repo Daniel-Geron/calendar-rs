@@ -308,13 +308,17 @@ impl App {
             self.actions.push(Action::Duplicate(ev.key()));
             ui.close();
         }
+        if ui.button(format!("{}   Convert to task", icon::TASK)).clicked() {
+            self.actions.push(Action::ToTask(ev.key()));
+            ui.close();
+        }
         if writable && ui.button(format!("{}   Delete", icon::DELETE)).clicked() {
             self.actions.push(Action::Delete(ev.key()));
             ui.close();
         }
         if let Some(link) = &ev.link {
             if ui.button(format!("{}   Open in Google Calendar", icon::OPEN)).clicked() {
-                let _ = open::that_detached(link);
+                let _ = crate::model::open_web(link);
                 ui.close();
             }
         }

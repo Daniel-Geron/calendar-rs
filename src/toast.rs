@@ -95,7 +95,7 @@ pub fn show(t: &Toast) -> windows::core::Result<()> {
         x += "</input>";
         x += r#"<action activationType="system" arguments="snooze" hint-inputId="snoozeTime" content=""/>"#;
     }
-    if let Some(j) = t.join {
+    if let Some(j) = t.join.filter(|j| crate::model::is_web_link(j)) {
         x += &format!(r#"<action activationType="protocol" arguments="{}" content="Join"/>"#, esc(j));
     }
     x += r#"<action activationType="system" arguments="dismiss" content=""/>"#;

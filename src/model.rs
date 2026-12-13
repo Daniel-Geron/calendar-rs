@@ -386,3 +386,85 @@ mod tests {
         assert_eq!(strip_html("a<br>b &amp; <b>c</b>"), "a\nb & c");
     }
 }
+
+/// True for a plain web address (`http://` or `https://`) that is safe to hand to Windows.
+///
+/// Links in events, tasks and attachments come from whoever wrote them (anyone can send you an
+/// invitation). Windows "opens" any string: a `file:` URL or a path runs the program it points
+/// to, and other schemes start whatever app handles them. So only web links are opened.
+pub fn is_web_link(url: &str) -> bool {
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"));
+    match rest {
+        Some(r) => !r.is_empty() && !r.starts_with(['/', '\\']) && !u.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\' || c == '"'),
+        None => false,
+    }
+}
+
+/// Web links in an event description (plain text or HTML, including `href`s that the shown
+/// text hides), in order, without duplicates. Only links [`is_web_link`] accepts.
+pub fn find_links(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let lower = text.to_ascii_lowercase();
+    let mut i = 0;
+    while let Some(p) = lower[i..].find("http").map(|p| p + i) {
+        let end = text[p..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>')).map_or(text.len(), |e| p + e);
+        let mut url = text[p..end].replace("&amp;", "&");
+        while url.ends_with(['.', ',', ')', ';', ':', '!', '?', ']']) {
+            url.pop();
+        }
+        i = end.max(p + 4);
+        if is_web_link(&url) && !out.contains(&url) {
+            out.push(url);
+        }
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    out
+}
+
+/// Opens a link from event/task data in the browser, if it's a web link (see [`is_web_link`]).
+pub fn open_web(url: &str) -> bool {
+    if !is_web_link(url) {
+        return false;
+    }
+    open::that_detached(url.trim()).is_ok()
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::is_web_link;
+
+    #[test]
+    fn links_in_descriptions() {
+        let d = r#"Notes: see https://example.com/a?b=1&amp;c=2. Also <a href="https://zoom.us/j/123">Join</a> (http://x.io/p), https://example.com/a?b=1&c=2 again; file:///C:/x.exe"#;
+        assert_eq!(super::find_links(d), vec!["https://example.com/a?b=1&c=2", "https://zoom.us/j/123", "http://x.io/p"]);
+        assert!(super::find_links("no links, just http talk").is_empty());
+    }
+
+    #[test]
+    fn only_web_links_open() {
+        for ok in ["https://meet.google.com/abc-defg-hij", "http://example.com/a?b=c&d=%20", "HTTPS://Drive.Google.com/file/d/x/view"] {
+            assert!(is_web_link(ok), "{ok}");
+        }
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            r"C:\Windows\System32\calc.exe",
+            r"\\server\share\evil.exe",
+            "httpevil.exe",
+            "http:evil",
+            "https://",
+            "https:///C:/evil.exe",
+            r"https://\\server\x",
+            "ms-settings:privacy",
+            "javascript:alert(1)",
+            "https://a.com/\" calc",
+            "https://a.com/ x",
+            "",
+        ] {
+            assert!(!is_web_link(bad), "{bad}");
+        }
+    }
+}

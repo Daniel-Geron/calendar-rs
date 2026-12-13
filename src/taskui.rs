@@ -408,6 +408,87 @@ impl App {
         self.editor = Some(e);
     }
 
+    /// "Convert to task": a task editor filled in from the event (title, notes, date, time and,
+    /// for a repeating event, the same repeat). Saving it can remove the event.
+    pub fn open_convert_to_task(&mut self, ev: &Event) {
+        if ev.cal_id == tasks::TASKS_CAL {
+            return;
+        }
+        let now = Local::now();
+        let cal = self.default_cal().unwrap_or_default();
+        let mut e = self.blank_editor(cal, now, now, true);
+        e.task = true;
+        e.title = ev.title.trim().to_string();
+        let mut notes = strip_html(&ev.description).trim().to_string();
+        if !ev.location.trim().is_empty() {
+            let loc = format!("Location: {}", ev.location.trim());
+            notes = if notes.is_empty() { loc } else { format!("{loc}\n\n{notes}") };
+        }
+        e.description = notes;
+        e.sd = ev.start_date();
+        e.ed = e.sd;
+        e.all_day = ev.all_day;
+        e.sm = if ev.all_day { 9 * 60 } else { minute_of_day(&ev.start) };
+        e.picker_month = month_start(ym_of(e.sd));
+        e.convert_remove = self.writable(ev);
+        e.convert_from = Some(ev.clone());
+        if let Some(sid) = &ev.recurring_event_id {
+            let mk = (ev.cal_id.clone(), sid.clone());
+            if let Some(m) = self.masters.get(&mk).cloned() {
+                crate::editor::fill_rule_for_task(&mut e, &m);
+            } else {
+                e.rule_loading = true;
+                self.fetch_master(mk);
+            }
+        }
+        self.popup = None;
+        self.editor = Some(e);
+    }
+
+    /// Sidebar list of open Google tasks that have no date (they can't appear in the calendar).
+    /// Tick one to complete it; click it to open it and give it a date.
+    pub fn undated_tasks_ui(&mut self, ui: &mut egui::Ui) {
+        let pal = self.pal;
+        let mut undated: Vec<GTask> = self.gtasks.iter().filter(|t| t.due.is_none() && !t.done && !t.title.trim().is_empty()).cloned().collect();
+        if undated.is_empty() {
+            return;
+        }
+        undated.sort_by_key(|t| t.title.to_lowercase());
+        let mut toggle = None;
+        let mut open = None;
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(RichText::new(format!("No date ({})", undated.len())).font(crate::theme::bold(14.0)).color(pal.text))
+            .id_salt("undated_tasks")
+            .default_open(true)
+            .show(ui, |ui| {
+                const SHOW: usize = 30;
+                for t in undated.iter().take(SHOW) {
+                    ui.horizontal(|ui| {
+                        let tick = ui.add(egui::Label::new(RichText::new(icon::CIRCLE).size(14.0).color(pal.dim)).sense(Sense::click()));
+                        if tick.on_hover_text("Mark completed").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            toggle = Some((t.list.clone(), t.id.clone()));
+                        }
+                        let r = bidi_text(ui, &t.title, font(13.0), pal.text, 1);
+                        let resp = ui.interact(r, Id::unique(("undated", &t.list, &t.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let tip = if t.notes.trim().is_empty() { "Open (give it a date)".to_string() } else { format!("{}\n\nClick to open and give it a date", t.notes.trim()) };
+                        if resp.on_hover_text(tip).clicked() {
+                            open = Some((t.list.clone(), t.id.clone()));
+                        }
+                    });
+                }
+                if undated.len() > SHOW {
+                    ui.label(RichText::new(format!("+{} more in Google Tasks", undated.len() - SHOW)).size(12.0).color(pal.dim));
+                }
+            });
+        if let Some((list, id)) = toggle {
+            self.toggle_task(list, id);
+        }
+        if let Some((list, id)) = open {
+            let ev = Event { id: format!("t|{list}|{id}"), cal_id: TASKS_CAL.into(), ..Default::default() };
+            self.open_task_editor(&ev, false, false);
+        }
+    }
+
     /// When a task will reach Google Tasks, as shown in the editor.
     fn task_when_text(&self, ed: &Editor) -> String {
         let at = local_at(ed.sd, if ed.all_day { 0 } else { ed.sm as i64 });
@@ -439,6 +520,24 @@ impl App {
         let ic = |ui: &mut egui::Ui, s: &str| {
             ui.add_sized([24.0, 22.0], egui::Label::new(RichText::new(s).size(16.0).color(pal.dim)));
         };
+        if let Some(ev) = &ed.convert_from {
+            ui.horizontal(|ui| {
+                ic(ui, icon::TASK);
+                if self.writable(ev) {
+                    let what = if ev.recurring() { "Remove the event (this and following) from the calendar" } else { "Remove the event from the calendar" };
+                    ui.checkbox(&mut ed.convert_remove, what);
+                } else {
+                    ui.label(RichText::new("The event stays in its calendar (you can't change it).").size(12.5).color(pal.dim));
+                }
+            });
+            if ed.rule_loading {
+                ui.horizontal(|ui| {
+                    ui.add_space(30.0);
+                    ui.add(egui::Spinner::new().size(12.0));
+                    ui.label(RichText::new("Loading how the event repeats…").size(12.5).color(pal.dim));
+                });
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ic(ui, icon::CLOCK);
             if ui.selectable_label(ed.picker == 1, ed.sd.format("%a, %b %-d, %Y").to_string()).clicked() {
@@ -539,6 +638,7 @@ impl App {
                 _ => tasks::new_id(),
             };
             let repeating = rrule.is_some();
+            let skip_extra = if repeating { ed.task_skip.clone() } else { vec![] };
             let (t2, n2, l2, r2, s2) = (title.clone(), notes.clone(), list.clone(), rrule.clone(), sid.clone());
             self.schedule = tasks::update_schedule(move |v| {
                 let prev = v.iter().find(|t| t.id == s2).cloned();
@@ -552,7 +652,13 @@ impl App {
                     minute,
                     rrule: r2,
                     last_created: if repeating { prev.as_ref().and_then(|p| p.last_created) } else { None },
-                    skip: prev.map(|p| p.skip).unwrap_or_default(),
+                    skip: {
+                        let mut s = prev.map(|p| p.skip).unwrap_or_default();
+                        s.extend(skip_extra.iter().copied().filter(|d| *d >= date));
+                        s.sort();
+                        s.dedup();
+                        s
+                    },
                 });
             });
             if let Some(TaskTarget::Google { list, id }) = ed.task_target.clone() {
@@ -760,7 +866,7 @@ impl App {
                         }
                         if let Some(l) = &link {
                             if ui.button("Open in Google Tasks").clicked() {
-                                let _ = open::that_detached(l);
+                                let _ = crate::model::open_web(l);
                             }
                         }
                     });
@@ -876,7 +982,7 @@ impl App {
                 for (i, a) in ed.attachments.iter().enumerate() {
                     ui.horizontal(|ui| {
                         if ui.link(&a.title).on_hover_text("Open").clicked() && !a.url.is_empty() {
-                            let _ = open::that_detached(&a.url);
+                            let _ = crate::model::open_web(&a.url);
                         }
                         if ui.small_button(icon::CLOSE).on_hover_text("Remove attachment").clicked() {
                             remove = Some(i);
@@ -925,7 +1031,7 @@ impl App {
                     if ui.add(b).clicked() {
                         match &url {
                             Some(u) => {
-                                let _ = open::that_detached(u);
+                                let _ = crate::model::open_web(u);
                             }
                             None => {
                                 self.api_notice = None;

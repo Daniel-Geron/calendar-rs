@@ -246,7 +246,7 @@ fn collect(api: &Api) -> Result<Vec<Due>, String> {
                     at,
                     title: ev.title_or_default(),
                     body: describe(&ev, settings.use_24h),
-                    join: ev.meet.clone(),
+                    join: ev.meet.clone().filter(|m| crate::model::is_web_link(m)),
                     color: ev.color_id.as_deref().and_then(crate::model::event_color).map_or(c.color, |c| [c.r(), c.g(), c.b()]),
                     task: false,
                 });

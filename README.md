@@ -10,9 +10,9 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 </p>
 
 - 📅 Day, 4-day, week, month, year and schedule views, with drag-and-drop to create, move and resize events
-- ✅ Google Tasks in the calendar, with times, repeats and reminders
+- ✅ Google Tasks in the calendar, with times, repeats and reminders, and any event can be turned into a task
 - 🔔 Windows notifications with Snooze and Join, even when the app is closed (the 3 MB background helper)
-- 🗓️ **Plan my days**: tell it what you want to do and it fits the sessions around your events
+- 🗓️ **Plan my days**: list what you like to do and every day gets a different mix, fitted around your events
 - ↔️ Real right-to-left support for Hebrew and Arabic, including mixed lines
 - ⌨️ The Google Calendar keyboard shortcuts you already know
 - 🔒 Your data goes only between your PC and Google, through your own OAuth client
@@ -63,7 +63,8 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 - Settings (`S`): notifications, weekends, declined events, week numbers, week start, 12/24h, default event duration, hour height, theme, sign out
 - Google Calendar keyboard shortcuts: `T` today, `D` `X` `W` `M` `Y` `A` views, `J`/`K` (or arrows) next/previous, `C` create, `E` edit, `Del` delete, `/` search, `G` go to date, `R` refresh, `S` settings, `L` plan my days, `?` list of shortcuts
 - **Smooth transitions**: dialogs and popups fade and grow in, the calendar slides when you go to the next or previous week, views fade when you switch, and the sidebar slides open and closed. Each takes about a sixth of a second, and nothing is redrawn once it ends.
-- **Right-to-left text** (Hebrew, Arabic), including lines that mix Hebrew with English and numbers, using the Unicode bidi algorithm
+- Links in event descriptions are clickable, including ones hidden behind link text (only web links open)
+- **Right-to-left text** (Hebrew, Arabic), including lines that mix Hebrew with English and numbers, using the Unicode bidi algorithm. In text boxes, clicking, dragging, ←/→ and the selection highlight follow the text as it appears on screen
 - **Event labels** like Google Calendar's (Gym/Exercise, Work, Finance…): named colors in the right-click menu and the editor. The pencil in that menu renames, recolors, adds or removes them.
 - **Attachments**: "Add attachment" in the editor uploads a file to your Google Drive and attaches it to the event (the same way Google Calendar does). Attachments show in the event popup.
 - Background sync every 5 minutes, plus an on-disk cache so the window shows your week instantly on launch. Offline, it shows your saved events and says so once, instead of an error every sync.
@@ -72,10 +73,11 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 
 **Plan my days** (under Create, or `L`) builds a schedule from what you want to do and adds it to your calendar.
 
-- **When:** a start day, how many days (1 to 62), the hours of your day, the most hours to plan per day, session length, breaks, and packed early or spread out.
-- **What:** each activity has hours, a priority from 1 to 5, a best time (morning, afternoon, evening or any) and a color. Hours are either **per day**, a **total** spread over the days, or **fill free time**, which shares whatever is left by priority (its hours, if set, cap it per day). Activity names can be Hebrew.
-- It plans around the events in your visible calendars (busy, timed and not declined) and skips time that has already passed. When there isn't room, lower priorities lose time first, and it lists what didn't fit.
-- **Generate** shows each day as a timeline. Click a session there to leave it out. **Add to calendar** creates the events in the calendar you pick, with a notification when each starts (or the calendar's defaults, or none). **Undo** in the toast removes them again and brings back anything they replaced. With **Replace what I planned before**, planning again deletes the upcoming events it added in those days instead of duplicating them. It never touches other events.
+- **When:** a start day, how many days (1 to 62) and the hours of your day.
+- **What:** each activity has about how long it runs, how often it comes up (**every day**, **most days**, **some days** or **now and then**), a best time (morning, afternoon, evening or any) and a color. **Pick one of** takes an optional list, such as different games: each session is one of them, and every one comes up before any repeats. Activity names can be Hebrew.
+- **Every day is different:** which activities come up, how long they run (some days are fuller than others) and their order are picked at random. **Shuffle** rolls a new plan. To get exactly the hours you gave, turn off **Make each day different** under **More settings**.
+- **More settings:** the most hours to plan per day, session length, breaks, packed early or spread out, notifications, and whether to plan around your events. It plans around the events in your visible calendars (busy, timed and not declined) and skips time that has already passed.
+- Each day shows as a timeline. Click a session there to leave it out. **Add to calendar** creates the events in the calendar you pick, with a notification when each starts (or the calendar's defaults, or none). **Undo** in the toast removes them again and brings back anything they replaced. With **Replace what I planned before**, planning again deletes the upcoming events it added in those days instead of duplicating them. It never touches other events.
 
 Planned events carry a private `dayplanner` tag, the same one an earlier standalone planner script used, so events from either are recognized. Settings are saved in `%APPDATA%\gcal-rs\planner.json`.
 
@@ -84,6 +86,10 @@ Planned events carry a private `dayplanner` tag, the same one an earlier standal
 Tasks with a date appear in a **Tasks** calendar (toggle it in the sidebar). Click one to mark it completed, edit or delete it. To create one, press **Create** and switch the editor from **Event** to **Task**: pick a date, optionally a time, a repeat rule, a list and notes.
 
 **Tasks only reach Google Tasks when their time comes.** Google Tasks normally shows a task as soon as it exists, whatever its date. Here, a task dated in the future, or a repeating task, is kept locally (`scheduled_tasks.json`) and shown in the calendar. The background helper adds it to Google Tasks at its date and time. For example, a task for Saturday Dec 12 at 15:15 appears in Google Tasks on Dec 12 at 15:15, not before. A repeating task adds each occurrence on its own day. The task popup also has **Add to Google Tasks now** and, for repeating tasks, **Skip this one**.
+
+**Tasks without a date** can't appear on a day, so they're listed under **No date** in the sidebar. Tick one to complete it, or click it to open it and give it a date.
+
+**Convert an event into a task** with the task button in its popup, or **Convert to task** in its right-click menu. The task editor opens with the event's title, date, time and notes (and its location). A repeating event gives a repeating task with the same repeat, skipping the same days the event skipped; a repeat that ends after a number of times ends on the same last day. Saving removes the event from the calendar (for a repeating event: this occurrence and the following ones, so past ones stay). Uncheck **Remove the event** to keep it. For a one-off event, Undo in the toast brings the event back.
 
 **Drag a task** to another day, or to another time in the day and week views, like an event. Undo is in the toast. Tasks with a time also get a reminder notification at that time.
 
@@ -198,7 +204,6 @@ Debug aid: set `GCAL_TRACE=1` to log per-frame render times to `%APPDATA%\gcal-r
 
 - Multiple Google accounts at once
 - Working location / out-of-office / focus-time event types (they are shown, but can't be created)
-- Tasks without a date (they're in Google Tasks but have no day to appear on in the calendar)
 
 ## Privacy
 

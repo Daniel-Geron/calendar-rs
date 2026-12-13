@@ -705,7 +705,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     Some(Btn::Join) => {
                         if let Some(j) = join {
-                            let _ = open::that_detached(j);
+                            let _ = crate::model::open_web(&j);
                         }
                         close(hwnd);
                     }
