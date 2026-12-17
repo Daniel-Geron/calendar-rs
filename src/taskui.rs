@@ -220,7 +220,7 @@ impl App {
     }
 
     /// Makes sure the background helper runs (it adds scheduled tasks on time).
-    fn kick_agent(&self) {
+    pub(crate) fn kick_agent(&self) {
         let on = self.settings.notifications;
         std::thread::spawn(move || notify::apply(on));
     }
@@ -228,29 +228,50 @@ impl App {
     // ------------------------------------------------------------------ actions
 
     pub fn toggle_task(&mut self, list: String, id: String) {
-        let Some(t) = self.gtasks.iter_mut().find(|t| t.list == list && t.id == id) else { return };
+        if let Some(done) = self.toggle_task_inner(list.clone(), id.clone()) {
+            let msg = if done { "Task completed" } else { "Task marked not done" };
+            self.notify_undo(msg, crate::app::Undo::TaskToggle { list, id });
+        }
+    }
+
+    /// Flips a Google task's done state (here and in Google). Returns the new state.
+    pub fn toggle_task_inner(&mut self, list: String, id: String) -> Option<bool> {
+        let t = self.gtasks.iter_mut().find(|t| t.list == list && t.id == id)?;
         t.done = !t.done;
         let done = t.done;
         self.rebuild_tasks();
-        self.notify(if done { "Task completed".into() } else { "Task marked not done".into() });
+        if self.demo {
+            return Some(done);
+        }
         self.spawn(move |api| {
             let body = if done { json!({ "status": "completed" }) } else { json!({ "status": "needsAction", "completed": Value::Null }) };
             Msg::TaskDone(api.patch_task(&list, &id, &body).map(|_| String::new()))
         });
+        Some(done)
     }
 
     pub fn delete_task(&mut self, r: TaskRef) {
         self.popup = None;
         match r {
             TaskRef::Google { list, id } => {
+                let old = self.gtask(&list, &id);
                 self.gtasks.retain(|t| !(t.list == list && t.id == id));
                 self.rebuild_tasks();
-                self.spawn(move |api| Msg::TaskDone(api.delete_task(&list, &id).map(|_| "Task deleted".into())));
+                if let Some(t) = old {
+                    self.notify_undo("Task deleted", crate::app::Undo::TaskRestore(t));
+                }
+                if !self.demo {
+                    self.spawn(move |api| Msg::TaskDone(api.delete_task(&list, &id).map(|_| String::new())));
+                }
             }
             TaskRef::Sched { id, .. } => {
-                self.schedule = tasks::update_schedule(|v| v.retain(|t| t.id != id));
+                let old = self.sched(&id);
+                self.change_schedule(|v| v.retain(|t| t.id != id));
                 self.rebuild_tasks();
-                self.notify("Scheduled task deleted".into());
+                match old {
+                    Some(t) => self.notify_undo("Scheduled task deleted", crate::app::Undo::SchedRestore(t)),
+                    None => self.notify("Scheduled task deleted".into()),
+                }
             }
             TaskRef::Repeat { list, title, .. } => {
                 // only stops showing the repeats here; Google Tasks keeps its own rule
@@ -264,6 +285,26 @@ impl App {
                 self.notify("Upcoming repeats hidden (Google Tasks still repeats it)".into());
             }
         }
+    }
+
+    /// Undo of a deleted Google task: adds it again (Google gives it a new id; its remembered
+    /// time and repeat are kept by list + title).
+    pub fn restore_gtask(&mut self, t: GTask) {
+        self.gtasks.push(t.clone());
+        self.rebuild_tasks();
+        self.notify("Task restored".into());
+        if self.demo {
+            return;
+        }
+        self.spawn(move |api| {
+            let r = api.insert_task(&t.list, &t.title, &t.notes, t.due).and_then(|g| {
+                if t.done {
+                    api.patch_task(&g.list, &g.id, &json!({ "status": "completed" }))?;
+                }
+                Ok("Task restored".to_string())
+            });
+            Msg::TaskDone(r)
+        });
     }
 
     /// A task chip was dragged: new date, and a new time if it is a timed task.
@@ -307,11 +348,7 @@ impl App {
                         t.minute = minute;
                     }
                 };
-                if self.demo {
-                    f(&mut self.schedule);
-                } else {
-                    self.schedule = tasks::update_schedule(f);
-                }
+                self.change_schedule(f);
                 self.rebuild_tasks();
                 self.kick_agent();
             }
@@ -319,8 +356,39 @@ impl App {
         }
     }
 
+    /// Changes the scheduled tasks, here and on disk (only here in demo mode).
+    pub fn change_schedule(&mut self, f: impl FnOnce(&mut Vec<SchedTask>)) {
+        if self.demo {
+            f(&mut self.schedule);
+        } else {
+            self.schedule = tasks::update_schedule(f);
+        }
+    }
+
+    /// Deletes one, the following, or all occurrences of a repeating scheduled task.
+    pub fn delete_sched(&mut self, ev: &Event, scope: crate::app::Scope) {
+        use crate::app::{Scope, Undo};
+        let Some(TaskRef::Sched { id, date }) = task_ref(&ev.id) else { return };
+        let Some(old) = self.sched(&id) else { return };
+        let left = match scope {
+            Scope::This => {
+                let mut t = old.clone();
+                t.skip.push(date);
+                Some(t)
+            }
+            Scope::Following => old.clone().ending_before(date),
+            Scope::All => None,
+        };
+        self.change_schedule(move |v| {
+            v.retain(|t| t.id != id);
+            v.extend(left);
+        });
+        self.rebuild_tasks();
+        self.notify_undo(if scope == Scope::This { "Task deleted" } else { "Tasks deleted" }, Undo::SchedRestore(old));
+    }
+
     fn skip_occurrence(&mut self, id: String, date: NaiveDate) {
-        self.schedule = tasks::update_schedule(|v| {
+        self.change_schedule(|v| {
             if let Some(t) = v.iter_mut().find(|t| t.id == id) {
                 t.skip.push(date);
             }
@@ -694,7 +762,7 @@ impl App {
             target => {
                 if let Some(TaskTarget::Sched { id }) = &target {
                     let id = id.clone();
-                    self.schedule = tasks::update_schedule(|v| v.retain(|t| t.id != id));
+                    self.change_schedule(|v| v.retain(|t| t.id != id));
                 }
                 self.spawn(move |api| {
                     let r = api.insert_task(&list, &title, &notes, Some(date)).and_then(|g| {
@@ -765,9 +833,12 @@ impl App {
                     if icon_button(ui, icon::CLOSE, "Close").clicked() {
                         keep = false;
                     }
-                    let tip = if sched.as_ref().is_some_and(|s| s.rrule.is_some()) { "Delete (all repeats)" } else { "Delete task" };
-                    if icon_button(ui, icon::DELETE, tip).clicked() {
-                        p.confirm_delete = true;
+                    if icon_button(ui, icon::DELETE, "Delete task (Del)").clicked() {
+                        if sched.as_ref().is_some_and(|s| s.rrule.is_some()) {
+                            act = Some(TaskAct::Delete); // asks which ones
+                        } else {
+                            p.confirm_delete = true;
+                        }
                     }
                     if icon_button(ui, icon::EDIT, "Edit task (E)").clicked() {
                         act = Some(TaskAct::Edit { hide: false, timed: false });
@@ -877,7 +948,9 @@ impl App {
                         ui.add_space(8.0);
                         let what = if matches!(r, TaskRef::Repeat { .. }) {
                             "Stop showing the upcoming repeats here?"
-                        } else if sched.as_ref().is_some_and(|s| s.rrule.is_some()) { "Delete this task and all its repeats?" } else { "Delete this task?" };
+                        } else {
+                            "Delete this task?"
+                        };
                         ui.label(what);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let b = Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(pal.danger);
@@ -912,7 +985,7 @@ impl App {
                     self.toggle_task(list, id);
                 }
             }
-            Some(TaskAct::Delete) => return self.delete_task(r),
+            Some(TaskAct::Delete) => return self.request_delete(ev.key()),
             Some(TaskAct::Edit { hide, timed }) => return self.open_task_editor(&ev, hide, timed),
             Some(TaskAct::AddNow) => {
                 if let TaskRef::Sched { id, date } = r {
@@ -955,7 +1028,7 @@ impl App {
             }
         }
         if ui.button(format!("{}   Delete", icon::DELETE)).clicked() {
-            self.delete_task(r);
+            self.actions.push(crate::app::Action::Delete(ev.key()));
             ui.close();
         }
     }

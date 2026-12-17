@@ -79,6 +79,18 @@ impl SchedTask {
         self.pending_between(self.date, today).into_iter().filter(|d| self.at(*d) <= now).next_back()
     }
 
+    /// The same task without its occurrences from `d` on. None if nothing is left to create.
+    pub fn ending_before(mut self, d: NaiveDate) -> Option<SchedTask> {
+        let mut r = self.rule()?;
+        let last = d - chrono::Duration::days(1);
+        if self.pending_between(self.date, last).is_empty() {
+            return None;
+        }
+        r.end = crate::recur::End::Until(last);
+        self.rrule = Some(r.to_rrule(true));
+        Some(self)
+    }
+
     /// Nothing left to create.
     pub fn finished(&self) -> bool {
         match (self.rule(), self.last_created) {
@@ -221,6 +233,11 @@ mod tests {
         assert_eq!(r.due_now(local_at(d(12, 9), 23 * 60)), None);
         assert_eq!(r.pending_between(d(12, 1), d(12, 11)), vec![d(12, 10), d(12, 11)]);
         assert!(!r.finished());
+
+        // "this and future ones": the earlier ones stay, or nothing does
+        let cut = r.clone().ending_before(d(12, 12)).unwrap();
+        assert_eq!(cut.pending_between(d(12, 1), d(12, 30)), vec![d(12, 10), d(12, 11)]);
+        assert_eq!(r.clone().ending_before(d(12, 10)), None);
 
         // timed Google tasks: open instances plus upcoming repeats, not completed ones
         let mut meta = std::collections::HashMap::new();

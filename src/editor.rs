@@ -12,6 +12,7 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use egui::{self, Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, Key, Layout, Margin, RichText, Sense, Stroke, TextEdit, vec2};
 use serde_json::{Value, json};
 
+#[derive(Clone)]
 pub struct Editor {
     pub key: Option<EvKey>,
     /// The event as it was when the editor opened (None for new events).
@@ -73,11 +74,32 @@ pub struct Editor {
     pub convert_remove: bool,
     /// Days the converted series skipped (its EXDATEs): the task skips them too.
     pub task_skip: Vec<NaiveDate>,
+    /// The content when the editor opened (`content()`), to tell whether anything was changed.
+    pub opened_as: String,
 }
 
 impl Editor {
+    /// Everything that can be edited, except the repeat rule (it may load after opening).
+    fn content(&self) -> String {
+        format!(
+            "{:?}",
+            (
+                (&self.title, &self.location, &self.description, &self.guest_input, &self.cal_id, &self.task_list),
+                (self.all_day, self.sd, self.sm, self.ed, self.em, &self.color_id, self.task, self.task_hide),
+                (self.use_default_rem, &self.reminders, &self.guests, &self.attachments),
+                (self.guests_can_modify, self.guests_can_invite, self.guests_can_see),
+                (self.add_meet, self.remove_meet, self.transparent, &self.visibility, self.convert_remove),
+            )
+        )
+    }
+
+    /// Closing it now would lose something.
+    fn has_changes(&self) -> bool {
+        if self.key.is_none() { !self.is_blank() } else { self.rule != self.orig_rule || self.content() != self.opened_as }
+    }
+
     /// A new event or task with nothing entered (only the prefilled date, time and calendar).
-    fn is_blank(&self) -> bool {
+    pub(crate) fn is_blank(&self) -> bool {
         self.key.is_none()
             && self.task_target.is_none()
             && [&self.title, &self.location, &self.description, &self.guest_input].iter().all(|t| t.trim().is_empty())
@@ -189,6 +211,7 @@ impl App {
             convert_from: None,
             convert_remove: false,
             task_skip: vec![],
+            opened_as: String::new(),
         }
     }
 
@@ -282,7 +305,7 @@ impl App {
 
     // ------------------------------------------------------------------ saving
 
-    fn editor_times(ed: &Editor) -> (DateTime<Local>, DateTime<Local>) {
+    pub(crate) fn editor_times(ed: &Editor) -> (DateTime<Local>, DateTime<Local>) {
         if ed.all_day {
             (local_midnight(ed.sd), local_midnight(ed.ed + Duration::days(1)))
         } else {
@@ -463,6 +486,9 @@ impl App {
 
     pub fn editor_ui(&mut self, ctx: &egui::Context) {
         let Some(mut ed) = self.editor.take() else { return };
+        if ed.opened_as.is_empty() {
+            ed.opened_as = ed.content();
+        }
         // series rule arrived?
         if ed.rule_loading {
             if let Some(o) = ed.orig.as_ref().or(ed.convert_from.as_ref()) {
@@ -587,12 +613,12 @@ impl App {
                 });
             });
 
-        // Clicking outside closes a new event or task that has nothing typed in it yet.
+        // Clicking outside always closes it; changes can be brought back with Undo.
         crate::anim::pop(ctx, "editor", resp.response.layer_id, resp.response.rect, 10.0);
         if resp.backdrop_response.clicked() && resp.is_top_modal && !resp.any_popup_open {
             if ed.picker != 0 {
                 ed.picker = 0;
-            } else if ed.is_blank() {
+            } else {
                 keep = false;
             }
         }
@@ -611,6 +637,36 @@ impl App {
         }
         if keep {
             self.editor = Some(ed);
+        } else if !save {
+            self.discard_editor(ed, None);
+        }
+    }
+
+    /// The editor (or the quick-create card, at `card`) was closed without saving: offers Undo if
+    /// something was typed or changed.
+    pub fn discard_editor(&mut self, ed: Editor, card: Option<egui::Rect>) {
+        if ed.has_changes() {
+            let msg = match (ed.key.is_some(), ed.task) {
+                (true, _) => "Changes not saved",
+                (false, true) => "Task not saved",
+                (false, false) => "Event not saved",
+            };
+            self.notify_undo(msg, crate::app::Undo::Discard(Box::new(ed), card));
+        }
+    }
+
+    /// Undo of closing the editor: opens it again as it was.
+    pub fn reopen_editor(&mut self, mut ed: Editor, card: Option<egui::Rect>) {
+        self.popup = None;
+        ed.first_frame = true;
+        ed.uploading = 0; // an upload that was running had nowhere to go
+        let open = self.editor.take().map(|e| (e, None)).or(self.quick.take().map(|q| (q.ed, Some(q.anchor))));
+        match card {
+            Some(anchor) => self.quick = Some(crate::quick::Quick { ed, anchor, opened: self.frame_nr }),
+            None => self.editor = Some(ed),
+        }
+        if let Some((e, card)) = open {
+            self.discard_editor(e, card);
         }
     }
 

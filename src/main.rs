@@ -17,6 +17,7 @@ mod planner;
 mod planui;
 mod popup;
 mod sound;
+mod quick;
 mod raster;
 mod recur;
 mod tasks;

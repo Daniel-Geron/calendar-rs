@@ -63,6 +63,8 @@ pub enum AuthState {
 pub enum DragMode {
     Move,
     Resize,
+    /// Stretching the top edge: changes the start.
+    ResizeTop,
 }
 
 #[derive(Clone)]
@@ -105,6 +107,14 @@ pub enum Undo {
     TaskMove { key: EvKey, start: DateTime<Local> },
     /// Day planner "Add to calendar": the events it added and the ones it replaced.
     Plan { cal: String, added: Vec<String>, removed: Vec<Event> },
+    /// A Google task marked completed / not done.
+    TaskToggle { list: String, id: String },
+    /// A deleted Google task (added again as a new task).
+    TaskRestore(crate::tasks::GTask),
+    /// A deleted scheduled task.
+    SchedRestore(crate::tasks::SchedTask),
+    /// The editor, or the quick-create card (with its place), closed without saving.
+    Discard(Box<Editor>, Option<Rect>),
 }
 
 pub struct Toast {
@@ -174,7 +184,8 @@ pub enum Modal {
 
 pub enum Action {
     Popup(EvKey, Rect),
-    New { start: DateTime<Local>, end: DateTime<Local>, all_day: bool },
+    /// A click or drag (`drag`) on empty space, drawn at `anchor`.
+    New { start: DateTime<Local>, end: DateTime<Local>, all_day: bool, anchor: Rect, drag: bool },
     GoDay(NaiveDate),
     Reschedule { key: EvKey, start: DateTime<Local>, end: DateTime<Local> },
     MoveDays { key: EvKey, days: i64 },
@@ -206,6 +217,7 @@ pub struct App {
     pub mini: NaiveDate,
     pub popup: Option<Popup>,
     pub editor: Option<Editor>,
+    pub quick: Option<crate::quick::Quick>,
     pub drag: Option<DragState>,
     pub create_drag: Option<CreateDrag>,
     pub day_drag: Option<DayDrag>,
@@ -219,10 +231,15 @@ pub struct App {
     pub actions: Vec<Action>,
     pub pal: Pal,
     pub frame_nr: u64,
+    /// A text box had focus at the end of the last frame (egui drops focus on Esc before
+    /// the app sees the key, so this is how we know Esc was pressed while typing).
+    was_typing: bool,
     /// Series masters (raw JSON) by (calendar, recurringEventId).
     pub masters: HashMap<EvKey, Value>,
     pub master_pending: HashSet<EvKey>,
     pub scope: Option<ScopeDialog>,
+    /// The dialog was already on screen last frame (so a key press is meant for it).
+    pub scope_shown: bool,
     pub search: Search,
     pub modal: Option<Modal>,
     pub gtasks: Vec<crate::tasks::GTask>,
@@ -271,6 +288,8 @@ impl App {
             editor: None,
             drag: None,
             create_drag: None,
+            quick: None,
+            scope_shown: false,
             day_drag: None,
             toast: None,
             last_sync: Instant::now(),
@@ -281,6 +300,7 @@ impl App {
             actions: vec![],
             pal: theme::pal(false),
             frame_nr: 0,
+            was_typing: false,
             masters: HashMap::new(),
             master_pending: HashSet::new(),
             scope: None,
@@ -772,6 +792,7 @@ impl App {
         self.generation += 1;
         self.popup = None;
         self.editor = None;
+        self.quick = None;
         self.modal = None;
         self.search = Search::default();
         self.auth = if self.client.is_some() { AuthState::SignedOut } else { AuthState::NoClient };
@@ -828,9 +849,23 @@ impl App {
         }
     }
 
+    /// Deleting it asks first: only this one, this and future ones, or all.
+    pub fn asks_which(&self, ev: &Event) -> bool {
+        use crate::taskui::{TaskRef, task_ref};
+        if ev.cal_id != crate::tasks::TASKS_CAL {
+            return ev.recurring();
+        }
+        matches!(task_ref(&ev.id), Some(TaskRef::Sched { id, .. }) if self.sched(&id).is_some_and(|s| s.rrule.is_some()))
+    }
+
     pub fn request_delete(&mut self, key: EvKey) {
         let Some(ev) = self.find_event(&key) else { return };
         if let Some(r) = crate::taskui::task_ref(&ev.id).filter(|_| ev.cal_id == crate::tasks::TASKS_CAL) {
+            if self.asks_which(&ev) {
+                self.popup = None;
+                self.scope = Some(ScopeDialog { ev, op: ScopedOp::Delete, allow_this: true, choice: Scope::This });
+                return;
+            }
             return self.delete_task(r);
         }
         self.popup = None;
@@ -891,6 +926,21 @@ impl App {
                 self.notify("Change undone".into());
             }
             Undo::Plan { cal, added, removed } => self.undo_plan(cal, added, removed),
+            Undo::TaskToggle { list, id } => {
+                self.toggle_task_inner(list, id);
+                self.notify("Change undone".into());
+            }
+            Undo::TaskRestore(t) => self.restore_gtask(t),
+            Undo::Discard(ed, card) => self.reopen_editor(*ed, card),
+            Undo::SchedRestore(t) => {
+                self.change_schedule(move |v| {
+                    v.retain(|x| x.id != t.id);
+                    v.push(t);
+                });
+                self.rebuild_tasks();
+                self.kick_agent();
+                self.notify("Task restored".into());
+            }
             Undo::TaskMove { key, start } => {
                 if let Some(ev) = self.find_event(&key) {
                     self.move_task(&ev, start, false);
@@ -902,6 +952,9 @@ impl App {
 
     fn run_scoped(&mut self, d: ScopeDialog, scope: Scope) {
         let ev = d.ev;
+        if ev.cal_id == crate::tasks::TASKS_CAL {
+            return self.delete_sched(&ev, scope);
+        }
         let key = ev.key();
         match (&d.op, scope) {
             (ScopedOp::Delete, Scope::This) => {
@@ -1121,7 +1174,7 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.editor.is_some() || self.modal.is_some() || self.scope.is_some() {
+        if ctx.egui_wants_keyboard_input() || self.editor.is_some() || self.modal.is_some() || self.scope.is_some() || self.quick.is_some() {
             return;
         }
         let pressed: Vec<Key> = ctx.input(|i| {
@@ -1166,8 +1219,14 @@ impl App {
                     }
                 }
                 Key::Delete | Key::Backspace => {
-                    if let Some(p) = &mut self.popup {
-                        p.confirm_delete = true;
+                    if let Some(ev) = self.popup.as_ref().and_then(|p| self.find_event(&p.key)) {
+                        if ev.cal_id != crate::tasks::TASKS_CAL && !self.writable(&ev) {
+                            // someone else's calendar
+                        } else if self.asks_which(&ev) {
+                            self.actions.push(Action::Delete(ev.key()));
+                        } else if let Some(p) = &mut self.popup {
+                            p.confirm_delete = true;
+                        }
                     }
                 }
                 Key::E => {
@@ -1187,6 +1246,7 @@ impl App {
         for a in std::mem::take(&mut self.actions) {
             match a {
                 Action::Popup(key, anchor) => {
+                    self.close_quick();
                     if let Some(ev) = self.find_event(&key) {
                         if let Some(sid) = &ev.recurring_event_id {
                             self.fetch_master((ev.cal_id.clone(), sid.clone()));
@@ -1201,12 +1261,13 @@ impl App {
                     }
                     self.popup = Some(Popup { key, anchor, opened: self.frame_nr, confirm_delete: false });
                 }
-                Action::New { start, end, all_day } => {
-                    // First click outside an open popup only closes it, like Google Calendar.
-                    if popup_was_open {
+                Action::New { start, end, all_day, anchor, drag } => {
+                    // First click outside an open popup or a draft only closes it, like
+                    // Google Calendar. Dragging out a new time always starts a new draft.
+                    if popup_was_open && !drag {
                         self.popup = None;
-                    } else if self.editor.is_none() {
-                        self.open_new(start, end, all_day);
+                    } else if self.editor.is_none() && (self.quick.is_none() || drag) {
+                        self.open_quick(start, end, all_day, anchor);
                     }
                 }
                 Action::GoDay(d) => {
@@ -1623,6 +1684,7 @@ impl App {
 
         self.apply_actions();
         self.popup_ui(&ctx);
+        self.quick_ui(&ctx);
         self.editor_ui(&ctx);
         if let Some(ed) = self.editor.as_mut().filter(|e| e.want_attach) {
             ed.want_attach = false;
@@ -1745,7 +1807,11 @@ impl App {
                     }
                     if writable {
                         if icon_button(ui, icon::DELETE, "Delete event (Del)").clicked() {
-                            p.confirm_delete = true;
+                            if ev.recurring() {
+                                delete = true; // asks which events
+                            } else {
+                                p.confirm_delete = true;
+                            }
                         }
                         if icon_button(ui, icon::EDIT, "Edit event (E)").clicked() {
                             edit = true;
@@ -1976,13 +2042,21 @@ impl App {
     }
 
     fn scope_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.scope.take() else { return };
+        let Some(mut d) = self.scope.take() else {
+            self.scope_shown = false;
+            return;
+        };
+        // the Enter or Esc that opened the dialog must not also answer it
+        let keys = std::mem::replace(&mut self.scope_shown, true);
+        let deleting = matches!(d.op, ScopedOp::Delete);
+        let task = d.ev.cal_id == crate::tasks::TASKS_CAL;
         let pal = self.pal;
         let mut keep = true;
         let mut ok = false;
         let title = match d.op {
-            ScopedOp::Delete => "Delete recurring event",
-            _ => "Edit recurring event",
+            ScopedOp::Delete if task => "Delete repeating task",
+            ScopedOp::Delete => "Delete repeating event",
+            _ => "Edit repeating event",
         };
         let shown = egui::Modal::new(Id::unique("scope"))
             .frame(Frame::popup(&ctx.global_style()).fill(pal.bg).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(24)))
@@ -1991,13 +2065,13 @@ impl App {
                 ui.label(RichText::new(title).size(20.0));
                 ui.add_space(10.0);
                 if d.allow_this {
-                    ui.radio_value(&mut d.choice, Scope::This, "This event");
+                    ui.radio_value(&mut d.choice, Scope::This, if task { "Only this task" } else { "Only this event" });
                 }
-                ui.radio_value(&mut d.choice, Scope::Following, "This and following events");
-                ui.radio_value(&mut d.choice, Scope::All, "All events");
+                ui.radio_value(&mut d.choice, Scope::Following, if task { "This task and future ones" } else { "This event and future events" });
+                ui.radio_value(&mut d.choice, Scope::All, if task { "All of them" } else { "All events" });
                 ui.add_space(14.0);
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
-                    let b = Button::new(RichText::new("OK").color(pal.on_accent)).fill(pal.accent).corner_radius(CornerRadius::same(18)).min_size(vec2(72.0, 34.0));
+                    let b = Button::new(RichText::new(if deleting { "Delete" } else { "OK" }).color(if deleting { Color32::WHITE } else { pal.on_accent })).fill(if deleting { pal.danger } else { pal.accent }).corner_radius(CornerRadius::same(18)).min_size(vec2(72.0, 34.0));
                     if ui.add(b).clicked() {
                         ok = true;
                     }
@@ -2007,10 +2081,10 @@ impl App {
                 });
             });
         crate::anim::pop(ctx, "scope", shown.response.layer_id, shown.response.rect, 10.0);
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if keys && ctx.input(|i| i.key_pressed(Key::Escape)) {
             keep = false;
         }
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+        if keys && ctx.input(|i| i.key_pressed(Key::Enter)) {
             ok = true;
         }
         if ok {
@@ -2108,7 +2182,7 @@ impl App {
                     }
                 });
                 ui.add_space(8.0);
-                ui.label(RichText::new("Mouse: drag on the grid to create, drag events to move them, drag their bottom edge to resize, right-click events and calendars for more.").size(12.0).color(pal.dim));
+                ui.label(RichText::new("Mouse: drag on the grid to create, drag events to move them, drag their top or bottom edge to stretch them, right-click events and calendars for more.").size(12.0).color(pal.dim));
                 ui.add_space(8.0);
                 if ui.button("Close").clicked() {
                     keep = false;
@@ -2417,7 +2491,7 @@ pub fn bidi_text(ui: &mut egui::Ui, text: &str, f: FontId, color: Color32, max_r
     if x == r.right() { Rect::from_min_max(pos2(r.right() - gw, r.top()), r.max) } else { Rect::from_min_size(r.min, vec2(gw, r.height())) }
 }
 
-fn describe_when(ev: &Event, h24: bool) -> String {
+pub(crate) fn describe_when(ev: &Event, h24: bool) -> String {
     if ev.all_day {
         let (a, b) = (ev.start_date(), ev.last_date());
         if a == b {
@@ -2467,12 +2541,20 @@ impl crate::backend::App for App {
         }
         self.pal = theme::pal(ctx.global_style().visuals.dark_mode);
         ctx.request_repaint_after(StdDuration::from_secs(30));
+        // Esc while typing only leaves the text box, so a dialog with typed text isn't closed
+        // (and the text lost) by one key. A new, still-empty event or task closes right away.
+        let guard = self.editor.as_ref().map_or(self.modal.as_ref().is_some_and(|m| !matches!(m, Modal::GoTo { .. })), |e| !e.is_blank()) || (self.editor.is_none() && self.quick_typed());
+        if self.was_typing && guard {
+            // egui already took the focus away; just keep the key from closing the dialog
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        }
 
         match self.auth {
             AuthState::Ready => self.main_ui(ui),
             _ => self.login_ui(ui),
         }
         self.toast_ui(&ctx);
+        self.was_typing = ctx.text_edit_focused();
     }
 
     fn on_exit(&mut self) {

@@ -45,14 +45,14 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 
 - **Day, 4 days, Week, Month, Year and Schedule** views, a mini month calendar, optional week numbers, and per-calendar show/hide (right-click a calendar for "Display this only" and its color)
 - Overlapping events laid out side by side, all-day and multi-day bars, and a red "now" line
-- **Click or drag on empty space** to create an event. **Drag an event** to move it, or drag its bottom edge to resize. All-day events and month-view chips can be dragged to other days. Times snap to 15 minutes.
-- **Undo** for deletes and moves (from the toast at the bottom left)
+- **Click or drag on empty space** to add an event right there: a block appears with a small card for the title (Enter saves, **More options** opens the full editor). Drag the block or its edges to change its time before saving. **Drag an event** to move it, or drag its top or bottom edge to stretch it. All-day events and month-view chips can be dragged to other days. Times snap to 15 minutes.
+- **Undo** for deletes and moves (from the toast at the bottom left), and for closing the editor without saving: click outside it (or outside the small card) to go back, and Undo brings back what you typed
 - Right-click any event for Edit / Duplicate / Delete / Open in Google Calendar / color
 - Event popup: time, repeat rule, location (opens in Maps), Google Meet join button, guests and their responses, description, notifications, calendar, and **RSVP** (Yes / No / Maybe)
 - Full editor, like Google's "More options" page:
   - date, time and all-day
   - **repeat**: Google's presets plus custom rules (every N days, weeks, months or years; weekdays; "on day 9" or "on the second Wednesday"; ends never, on a date, or after N times)
-  - **recurring events**: choose *this event*, *this and following events*, or *all events* when saving, moving or deleting
+  - **repeating events**: choose *only this event*, *this event and future events*, or *all events* when saving, moving or deleting. Deleting a repeating scheduled task asks the same.
   - **Google Meet**: add or remove a link
   - **notifications**: the calendar defaults, or up to 5 custom popup and email reminders
   - **guests**: add or remove guests, mark them optional, and set permissions (modify, invite others, see guest list). Invitations and updates are emailed.

@@ -4,6 +4,7 @@
 use crate::app::{Action, App, CreateDrag, DayDrag, DragMode, DragState};
 use crate::bidi;
 use crate::model::*;
+use crate::quick::DRAFT_ID;
 use crate::theme::{self, Pal, bold, font, icon};
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use egui::{self, Align2, Color32, CursorIcon, FontId, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -291,6 +292,49 @@ fn layout_columns(segs: &mut [Seg], min_len: i64) {
     }
 }
 
+/// The part of an event on `day`, in minutes from its midnight.
+fn day_piece(ev: &Event, day: NaiveDate) -> Option<(f32, f32)> {
+    let (ds, de) = (local_midnight(day), local_midnight(day + Duration::days(1)));
+    (ev.start < de && ev.end > ds).then(|| ((ev.start.max(ds) - ds).num_minutes() as f32, (ev.end.min(de) - ds).num_minutes() as f32))
+}
+
+/// Which edges of an event's block can be dragged to stretch it.
+struct Edges {
+    top: bool,
+    bottom: bool,
+}
+
+impl Edges {
+    fn of(ev: &Event, day: NaiveDate, r: Rect, stretch: bool) -> Edges {
+        Edges {
+            // a very short block keeps its upper part for moving it
+            top: stretch && r.height() >= 28.0 && ev.start >= local_midnight(day),
+            bottom: stretch && ev.end <= local_midnight(day + Duration::days(1)),
+        }
+    }
+
+    fn at(&self, y: f32, r: Rect) -> DragMode {
+        let zone = (r.height() * 0.3).min(8.0);
+        if self.bottom && y > r.bottom() - zone {
+            DragMode::Resize
+        } else if self.top && y < r.top() + zone {
+            DragMode::ResizeTop
+        } else {
+            DragMode::Move
+        }
+    }
+
+    /// Small bars that show where to grab.
+    fn grips(&self, p: &Painter, r: Rect, fill: Color32) {
+        let c = theme::on_color(fill).gamma_multiply(0.75);
+        for (on, y) in [(self.top, r.top() + 3.0), (self.bottom, r.bottom() - 3.0)] {
+            if on {
+                p.rect_filled(Rect::from_center_size(pos2(r.center().x, y), vec2(22.0, 2.0)), 1, c);
+            }
+        }
+    }
+}
+
 impl App {
     /// Right-click menu for an event.
     pub fn event_menu(&mut self, ui: &mut egui::Ui, ev: &Event) {
@@ -424,7 +468,11 @@ impl App {
         if self.day_drag.is_some() && ui.input(|i| i.pointer.any_released()) {
             let d = self.day_drag.take().unwrap();
             let days = (d.cur - d.grab).num_days();
-            if days != 0 {
+            if d.key.1 == DRAFT_ID {
+                if let Some(e) = self.draft_event() {
+                    self.set_draft_times(e.start + Duration::days(days), e.end + Duration::days(days));
+                }
+            } else if days != 0 {
                 self.actions.push(Action::MoveDays { key: d.key, days });
             }
         }
@@ -440,7 +488,8 @@ impl App {
         let n = days.len();
         let first = days[0];
         let last = days[n - 1];
-        let events = self.events_between(first, last);
+        let mut events = self.events_between(first, last);
+        events.extend(self.draft_event().filter(|e| e.is_long()));
         let full = ui.available_rect_before_wrap();
         let col_w = ((full.width() - GUTTER) / n as f32).max(10.0);
         let col_x = |i: usize| full.left() + GUTTER + i as f32 * col_w;
@@ -515,7 +564,11 @@ impl App {
             } else {
                 self.draw_chip(&p, r, e, !starts_before, !ends_after, true);
             }
-            let writable = self.writable(e);
+            let draft = e.id == DRAFT_ID;
+            if draft {
+                self.set_draft_anchor(r);
+            }
+            let writable = draft || self.writable(e);
             let resp = ui.interact(r, Id::unique(("allday", &e.cal_id, &e.id)), if writable { Sense::click_and_drag() } else { Sense::click() });
             if resp.drag_started() && writable {
                 if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
@@ -523,6 +576,9 @@ impl App {
                     self.day_drag = Some(DayDrag { key: e.key(), grab: d, cur: d });
                     self.popup = None;
                 }
+            }
+            if draft {
+                continue;
             }
             resp.context_menu(|ui| self.event_menu(ui, e));
             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -553,7 +609,8 @@ impl App {
         if strip_resp.clicked() {
             if let Some(pos) = strip_resp.interact_pointer_pos() {
                 let d = day_at(pos.x);
-                self.actions.push(Action::New { start: local_midnight(d), end: local_midnight(d + Duration::days(1)), all_day: true });
+                let anchor = Rect::from_center_size(pos, vec2(8.0, 8.0));
+                self.actions.push(Action::New { start: local_midnight(d), end: local_midnight(d + Duration::days(1)), all_day: true, anchor, drag: false });
             }
         }
         p.hline(full.left()..=full.right(), strip.bottom(), Stroke::new(1.0, pal.line));
@@ -632,12 +689,14 @@ impl App {
 
             let writable = self.writable(ev);
             let resp = ui.interact(r, Id::unique(("seg", &ev.cal_id, &ev.id, sg.day)), if writable { Sense::click_and_drag() } else { Sense::click() });
-            let is_end_piece = ev.end <= local_midnight(days[sg.day] + Duration::days(1));
-            let near_bottom = resp.hover_pos().is_some_and(|h| h.y > r.bottom() - 7.0);
-            let resp = if writable && near_bottom && is_end_piece {
-                resp.on_hover_cursor(CursorIcon::ResizeVertical)
-            } else {
-                resp.on_hover_cursor(CursorIcon::PointingHand)
+            let stretch = writable && ev.cal_id != crate::tasks::TASKS_CAL; // tasks have no length
+            let modes = Edges::of(ev, days[sg.day], r, stretch);
+            if resp.hovered() && dragging.is_none() {
+                modes.grips(&p, r, self.ev_color(ev));
+            }
+            let resp = match resp.hover_pos().map(|h| modes.at(h.y, r)) {
+                Some(DragMode::Resize | DragMode::ResizeTop) => resp.on_hover_cursor(CursorIcon::ResizeVertical),
+                _ => resp.on_hover_cursor(CursorIcon::PointingHand),
             };
             resp.context_menu(|ui| self.event_menu(ui, ev));
             if resp.clicked() {
@@ -648,7 +707,7 @@ impl App {
                 if let Some(o) = origin {
                     let (pi, pm) = pos_to(o);
                     let grab = local_at(days[pi], pm);
-                    let mode = if o.y > r.bottom() - 7.0 && is_end_piece { DragMode::Resize } else { DragMode::Move };
+                    let mode = modes.at(o.y, r);
                     self.drag = Some(DragState {
                         key: ev.key(),
                         mode,
@@ -659,6 +718,42 @@ impl App {
                         new_end: ev.end,
                     });
                     self.popup = None;
+                }
+            }
+        }
+
+        // ---- the draft of a new event (quick create): move it or stretch either edge
+        let draft = self.draft_event().filter(|e| !e.is_long());
+        if let Some(ev) = &draft {
+            for (di, day) in days.iter().enumerate() {
+                let Some((s, e)) = day_piece(ev, *day) else { continue };
+                let r = Rect::from_min_max(
+                    pos2(col_x(di) + 1.0, top + s / 60.0 * hh + 1.0),
+                    pos2(col_x(di) + col_w - 10.0, (top + e / 60.0 * hh).max(top + s / 60.0 * hh + 18.0) - 1.0),
+                );
+                if dragging.is_some() {
+                    continue; // the drag ghost below shows it
+                }
+                self.draw_event_block(&p, r, ev, false, false);
+                let modes = Edges::of(ev, *day, r, ev.cal_id != crate::tasks::TASKS_CAL);
+                modes.grips(&p, r, self.ev_color(ev));
+                self.set_draft_anchor(r);
+                let resp = ui.interact(r, Id::unique(("draft", di)), Sense::click_and_drag());
+                let mode = modes.at(resp.hover_pos().map_or(r.center().y, |h| h.y), r);
+                let resp = resp.on_hover_cursor(if matches!(mode, DragMode::Move) { CursorIcon::Grab } else { CursorIcon::ResizeVertical });
+                if resp.drag_started() && self.drag.is_none() {
+                    if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+                        let (pi, pm) = pos_to(o);
+                        self.drag = Some(DragState {
+                            key: ev.key(),
+                            mode: modes.at(o.y, r),
+                            orig_start: ev.start,
+                            orig_end: ev.end,
+                            grab_offset_min: (local_at(days[pi], pm) - ev.start).num_minutes(),
+                            new_start: ev.start,
+                            new_end: ev.end,
+                        });
+                    }
                 }
             }
         }
@@ -679,19 +774,20 @@ impl App {
                         d.new_start = d.orig_start;
                         d.new_end = ne.max(d.orig_start + Duration::minutes(15));
                     }
+                    DragMode::ResizeTop => {
+                        let ns = local_at(days[pi], round15(pm));
+                        d.new_start = ns.min(d.orig_end - Duration::minutes(15));
+                        d.new_end = d.orig_end;
+                    }
                 }
             }
             self.drag = Some(d.clone());
-            if let Some(ev) = events.iter().find(|e| e.key() == d.key) {
+            if let Some(ev) = events.iter().chain(&draft).find(|e| e.key() == d.key) {
                 let mut ghost = ev.clone();
                 ghost.start = d.new_start;
                 ghost.end = d.new_end;
                 for (di, day) in days.iter().enumerate() {
-                    let ds = local_midnight(*day);
-                    let de = local_midnight(*day + Duration::days(1));
-                    if ghost.start < de && ghost.end > ds {
-                        let s = (ghost.start.max(ds) - ds).num_minutes() as f32;
-                        let e = (ghost.end.min(de) - ds).num_minutes() as f32;
+                    if let Some((s, e)) = day_piece(&ghost, *day) {
                         let r = Rect::from_min_max(
                             pos2(col_x(di) + 1.0, top + s / 60.0 * hh + 1.0),
                             pos2(col_x(di) + col_w - 10.0, (top + e / 60.0 * hh).max(top + s / 60.0 * hh + 18.0) - 1.0),
@@ -702,11 +798,13 @@ impl App {
             }
             if ui.input(|i| i.pointer.any_released()) {
                 self.drag = None;
-                if d.new_start != d.orig_start || d.new_end != d.orig_end {
+                if d.key.1 == DRAFT_ID {
+                    self.set_draft_times(d.new_start, d.new_end);
+                } else if d.new_start != d.orig_start || d.new_end != d.orig_end {
                     self.actions.push(Action::Reschedule { key: d.key, start: d.new_start, end: d.new_end });
                 }
             } else {
-                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                ui.ctx().set_cursor_icon(if matches!(d.mode, DragMode::Move) { CursorIcon::Grabbing } else { CursorIcon::ResizeVertical });
             }
         }
 
@@ -725,11 +823,13 @@ impl App {
                 cd.b = if m >= cd.a { (round15(m)).max(cd.a + 15) } else { floor_to(m, 15) };
             }
             let (s, e) = (cd.a.min(cd.b), cd.a.max(cd.b).max(cd.a.min(cd.b) + 15));
+            let mut anchor = Rect::NOTHING;
             if let Some(di) = days.iter().position(|x| *x == cd.day) {
                 let r = Rect::from_min_max(
                     pos2(col_x(di) + 1.0, top + s as f32 / 60.0 * hh + 1.0),
                     pos2(col_x(di) + col_w - 10.0, top + e as f32 / 60.0 * hh - 1.0),
                 );
+                anchor = r;
                 p.rect_filled(r, 5, pal.accent);
                 let label = format!("(No title)\n{}", fmt_time_range(&local_at(cd.day, s), &local_at(cd.day, e), h24));
                 draw_text(&p.with_clip_rect(r), &label, bold(12.0), pal.on_accent, r.shrink2(vec2(6.0, 2.0)), 2);
@@ -737,14 +837,15 @@ impl App {
             if bg.drag_stopped() || ui.input(|i| i.pointer.any_released()) {
                 let day = cd.day;
                 self.create_drag = None;
-                self.actions.push(Action::New { start: local_at(day, s), end: local_at(day, e), all_day: false });
+                self.actions.push(Action::New { start: local_at(day, s), end: local_at(day, e), all_day: false, anchor, drag: true });
             }
         }
         if bg.clicked() {
             if let Some(pos) = bg.interact_pointer_pos() {
                 let (i, m) = pos_to(pos);
                 let s = floor_to(m, 30);
-                self.actions.push(Action::New { start: local_at(days[i], s), end: local_at(days[i], s + dur), all_day: false });
+                let anchor = Rect::from_center_size(pos, vec2(8.0, 8.0));
+                self.actions.push(Action::New { start: local_at(days[i], s), end: local_at(days[i], s + dur), all_day: false, anchor, drag: false });
             }
         }
 
@@ -763,7 +864,8 @@ impl App {
         let h24 = self.settings.use_24h;
         let (gs, weeks) = month_grid(self.cursor, self.settings.week_starts_monday);
         let cur_month = self.cursor.month();
-        let events = self.events_between(gs, gs + Duration::days(weeks as i64 * 7 - 1));
+        let mut events = self.events_between(gs, gs + Duration::days(weeks as i64 * 7 - 1));
+        events.extend(self.draft_event());
         let full = ui.available_rect_before_wrap();
         let bg = ui.allocate_rect(full, Sense::click());
         let p = ui.painter().clone();
@@ -931,7 +1033,11 @@ impl App {
                             p.hline(title_r.left()..=title_r.right(), r.center().y, Stroke::new(1.0, tc));
                         }
                     }
-                    let writable = self.writable(e);
+                    let draft = e.id == DRAFT_ID;
+                    if draft && i == *i0 {
+                        self.set_draft_anchor(r);
+                    }
+                    let writable = draft || self.writable(e);
                     let resp = ui.interact(r, Id::unique(("mchip", &e.cal_id, &e.id, w, i)), if writable { Sense::click_and_drag() } else { Sense::click() });
                     if resp.drag_started() && writable {
                         if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
@@ -939,6 +1045,10 @@ impl App {
                             self.day_drag = Some(DayDrag { key: e.key(), grab: d, cur: d });
                             self.popup = None;
                         }
+                    }
+                    if draft {
+                        i = j + 1;
+                        continue;
                     }
                     resp.context_menu(|ui| self.event_menu(ui, e));
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -969,7 +1079,8 @@ impl App {
             if let Some(pos) = bg.interact_pointer_pos() {
                 if pos.y > full.top() + hdr_h {
                     let d = date_at(pos);
-                    self.actions.push(Action::New { start: local_midnight(d), end: local_midnight(d + Duration::days(1)), all_day: true });
+                    let anchor = Rect::from_center_size(pos, vec2(8.0, 8.0));
+                    self.actions.push(Action::New { start: local_midnight(d), end: local_midnight(d + Duration::days(1)), all_day: true, anchor, drag: false });
                 }
             }
         }
