@@ -47,6 +47,7 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 - Overlapping events laid out side by side, all-day and multi-day bars, and a red "now" line
 - **Click or drag on empty space** to add an event right there: a block appears with a small card for the title (Enter saves, **More options** opens the full editor). Drag the block or its edges to change its time before saving. **Drag an event** to move it, or drag its top or bottom edge to stretch it. All-day events and month-view chips can be dragged to other days. Times snap to 15 minutes.
 - **Undo** for deletes and moves (from the toast at the bottom left), and for closing the editor without saving: click outside it (or outside the small card) to go back, and Undo brings back what you typed
+- **Double-click** an event or task to open the full editor
 - Right-click any event for Edit / Duplicate / Delete / Open in Google Calendar / color
 - Event popup: time, repeat rule, location (opens in Maps), Google Meet join button, guests and their responses, description, notifications, calendar, and **RSVP** (Yes / No / Maybe)
 - Full editor, like Google's "More options" page:

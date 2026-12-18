@@ -1299,7 +1299,8 @@ impl App {
                 }
                 Action::Delete(key) => self.request_delete(key),
                 Action::Edit(key) => {
-                    if let Some(ev) = self.find_event(&key) {
+                    // read-only calendars can't be edited (tasks always can)
+                    if let Some(ev) = self.find_event(&key).filter(|e| e.cal_id == crate::tasks::TASKS_CAL || self.writable(e)) {
                         self.open_edit(&ev);
                     }
                 }

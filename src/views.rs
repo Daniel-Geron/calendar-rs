@@ -581,8 +581,12 @@ impl App {
                 continue;
             }
             resp.context_menu(|ui| self.event_menu(ui, e));
-            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            if resp.clicked() {
                 self.actions.push(Action::Popup(e.key(), r));
+            }
+            if resp.double_clicked() {
+                self.actions.push(Action::Edit(e.key())); // opens the full editor
             }
         }
         // all-day drag ghost
@@ -701,6 +705,9 @@ impl App {
             resp.context_menu(|ui| self.event_menu(ui, ev));
             if resp.clicked() {
                 self.actions.push(Action::Popup(ev.key(), r));
+            }
+            if resp.double_clicked() {
+                self.actions.push(Action::Edit(ev.key())); // opens the full editor
             }
             if resp.drag_started() && writable && self.drag.is_none() {
                 let origin = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
@@ -1051,9 +1058,13 @@ impl App {
                         continue;
                     }
                     resp.context_menu(|ui| self.event_menu(ui, e));
-                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    if resp.clicked() {
                         self.actions.push(Action::Popup(e.key(), r));
                         consumed_click = true;
+                    }
+                    if resp.double_clicked() {
+                        self.actions.push(Action::Edit(e.key())); // opens the full editor
                     }
                     i = j + 1;
                 }
@@ -1180,6 +1191,9 @@ impl App {
             } else {
                 self.actions.push(Action::Popup(e.key(), r));
             }
+        }
+        if resp.double_clicked() {
+            self.actions.push(Action::Edit(e.key())); // opens the full editor
         }
     }
 
