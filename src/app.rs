@@ -162,12 +162,24 @@ enum SeriesOp {
     Delete,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Notifications,
+    Account,
+}
+
+/// How long Ctrl+Z still works after the toast with Undo has gone.
+const UNDO_FOR: StdDuration = StdDuration::from_secs(300);
+
 #[derive(Default)]
 pub struct Search {
     pub open: bool,
     pub focus: bool,
     pub query: String,
     pub last_query: String,
+    /// When the text last changed; a full search runs once typing pauses.
+    pub typed_at: Option<Instant>,
     pub results: Option<Vec<Event>>,
     pub running: bool,
 }
@@ -222,6 +234,11 @@ pub struct App {
     pub create_drag: Option<CreateDrag>,
     pub day_drag: Option<DayDrag>,
     pub toast: Option<Toast>,
+    /// The latest undoable change, for Ctrl+Z after its toast is gone.
+    last_undo: Option<(Undo, Instant)>,
+    settings_tab: SettingsTab,
+    /// How far the hour grid is scrolled (to keep the time under the mouse when zooming).
+    pub grid_offset: f32,
     pub last_sync: Instant,
     pub scroll_to_now: bool,
     pub busy: usize,
@@ -292,6 +309,9 @@ impl App {
             scope_shown: false,
             day_drag: None,
             toast: None,
+            last_undo: None,
+            settings_tab: SettingsTab::General,
+            grid_offset: 0.0,
             last_sync: Instant::now(),
             scroll_to_now: true,
             busy: 0,
@@ -406,6 +426,26 @@ impl App {
         out
     }
 
+    /// How many events and tasks each day has (for the year view).
+    pub fn day_counts(&self, from: NaiveDate, to: NaiveDate) -> HashMap<NaiveDate, usize> {
+        let mut seen = HashSet::new();
+        let mut out = HashMap::new();
+        let months = months_between(from, to);
+        for c in self.calendars.iter().filter(|c| self.cal_visible(c)) {
+            for e in months.iter().filter_map(|ym| self.buckets.get(&(c.id.clone(), *ym))).flatten() {
+                if (!self.settings.show_declined && e.declined()) || !seen.insert((&e.cal_id, &e.id)) {
+                    continue;
+                }
+                let (mut d, last) = (e.start_date().max(from), e.last_date().min(to));
+                while d <= last {
+                    *out.entry(d).or_insert(0) += 1;
+                    d += Duration::days(1);
+                }
+            }
+        }
+        out
+    }
+
     pub fn find_event(&self, key: &EvKey) -> Option<Event> {
         self.buckets
             .iter()
@@ -513,7 +553,7 @@ impl App {
 
     /// Fetch any months the current view needs that we don't have yet.
     fn ensure_loaded(&mut self) {
-        if self.api.is_none() || self.calendars.is_empty() || self.settings.view == View::Year {
+        if self.api.is_none() || self.calendars.is_empty() {
             return;
         }
         let (a, b) = self.visible_range();
@@ -754,11 +794,37 @@ impl App {
     }
 
     pub fn notify(&mut self, s: String) {
+        self.drop_toast();
         self.toast = Some(Toast { msg: s, at: Instant::now(), undo: None });
     }
 
     pub fn notify_undo(&mut self, s: &str, undo: Undo) {
+        self.last_undo = None;
         self.toast = Some(Toast { msg: s.into(), at: Instant::now(), undo: Some(undo) });
+    }
+
+    /// Takes the toast off the screen; Ctrl+Z can still undo what it offered to.
+    fn drop_toast(&mut self) {
+        if let Some(Toast { undo: Some(u), at, .. }) = self.toast.take() {
+            self.last_undo = Some((u, at));
+        }
+    }
+
+    /// A change that can't be undone was made, so Ctrl+Z must not undo an older one instead.
+    pub fn forget_undo(&mut self) {
+        self.last_undo = None;
+        if self.toast.as_ref().is_some_and(|t| t.undo.is_some()) {
+            self.toast = None;
+        }
+    }
+
+    /// Ctrl+Z
+    fn undo_last(&mut self) {
+        self.drop_toast();
+        match self.last_undo.take().filter(|(_, at)| at.elapsed() < UNDO_FOR) {
+            Some((u, _)) => self.undo(u),
+            None => self.notify("Nothing to undo".into()),
+        }
     }
 
     pub fn start_sign_in(&mut self) {
@@ -951,6 +1017,7 @@ impl App {
     }
 
     fn run_scoped(&mut self, d: ScopeDialog, scope: Scope) {
+        self.forget_undo();
         let ev = d.ev;
         if ev.cal_id == crate::tasks::TASKS_CAL {
             return self.delete_sched(&ev, scope);
@@ -1040,12 +1107,17 @@ impl App {
         self.mutate(None, vec![], move |api| api.set_calendar_color(&id, color).map(|_| None));
     }
 
-    fn new_at_next_hour(&mut self) {
+    /// Opens the small card for an event in the next hour, next to `anchor` unless the view
+    /// on screen draws the event.
+    fn new_at_next_hour(&mut self, anchor: Rect) {
         let now = Local::now();
         let d = self.cursor;
         let m = if d == self.today { ((minute_of_day(&now) / 60 + 1) * 60).min(23 * 60) } else { 9 * 60 };
         let s = local_at(d, m as i64);
-        self.open_new(s, s + Duration::minutes(self.settings.default_duration as i64), false);
+        self.open_quick(s, s + Duration::minutes(self.settings.default_duration as i64), false, anchor);
+        if let Some(q) = &mut self.quick {
+            q.reveal = true;
+        }
     }
 
     // ------------------------------------------------------------------ search
@@ -1055,23 +1127,10 @@ impl App {
         if q.is_empty() {
             return;
         }
-        self.popup = None;
+        self.search.typed_at = None;
         self.search.last_query = q.clone();
         if self.demo {
-            let ql = q.to_lowercase();
-            let mut seen = HashSet::new();
-            let mut v: Vec<Event> = self
-                .buckets
-                .values()
-                .flatten()
-                .filter(|e| {
-                    (e.title.to_lowercase().contains(&ql) || e.location.to_lowercase().contains(&ql) || e.description.to_lowercase().contains(&ql))
-                        && seen.insert(e.key())
-                })
-                .cloned()
-                .collect();
-            v.sort_by_key(|e| e.start);
-            self.search.results = Some(v);
+            self.search.results = Some(self.local_matches(&q));
             return;
         }
         self.search.running = true;
@@ -1092,6 +1151,41 @@ impl App {
             all.sort_by_key(|e| e.start);
             Msg::Search { query: q, result: Ok(all) }
         });
+    }
+
+    /// Search-as-you-type: shows matches among the loaded events right away.
+    fn search_typed(&mut self) {
+        self.popup = None;
+        let q = self.search.query.trim().to_string();
+        self.search.running = false;
+        if q.is_empty() {
+            self.search.results = None;
+            self.search.typed_at = None;
+            self.search.last_query.clear();
+            return;
+        }
+        self.search.results = Some(self.local_matches(&q));
+        self.search.last_query = q;
+        self.search.typed_at = Some(Instant::now());
+    }
+
+    fn local_matches(&self, q: &str) -> Vec<Event> {
+        let ql = q.to_lowercase();
+        let shown: HashSet<&str> = self.calendars.iter().filter(|c| self.cal_visible(c)).map(|c| c.id.as_str()).collect();
+        let mut seen = HashSet::new();
+        let mut v: Vec<Event> = self
+            .buckets
+            .iter()
+            .filter(|((c, _), _)| shown.contains(c.as_str()))
+            .flat_map(|(_, v)| v)
+            .filter(|e| {
+                (e.title.to_lowercase().contains(&ql) || e.location.to_lowercase().contains(&ql) || e.description.to_lowercase().contains(&ql))
+                    && seen.insert(e.key())
+            })
+            .cloned()
+            .collect();
+        v.sort_by_key(|e| e.start);
+        v
     }
 
     /// Tasks (from the Tasks calendar, which Google's event search doesn't cover) matching a query.
@@ -1177,6 +1271,11 @@ impl App {
         if ctx.egui_wants_keyboard_input() || self.editor.is_some() || self.modal.is_some() || self.scope.is_some() || self.quick.is_some() {
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
+            self.popup = None;
+            self.undo_last();
+            return;
+        }
         let pressed: Vec<Key> = ctx.input(|i| {
             if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command {
                 return vec![];
@@ -1184,7 +1283,7 @@ impl App {
             [
                 Key::T, Key::D, Key::W, Key::M, Key::A, Key::X, Key::Y, Key::J, Key::K, Key::N, Key::P,
                 Key::C, Key::R, Key::Escape, Key::Delete, Key::Backspace, Key::E, Key::ArrowLeft,
-                Key::ArrowRight, Key::Slash, Key::Questionmark, Key::S, Key::G,
+                Key::ArrowRight, Key::Slash, Key::Questionmark, Key::S, Key::G, Key::L,
             ]
             .into_iter()
             .filter(|k| i.key_pressed(*k))
@@ -1201,7 +1300,11 @@ impl App {
                 Key::Y => self.set_view(View::Year),
                 Key::J | Key::N | Key::ArrowRight => self.step(1),
                 Key::K | Key::P | Key::ArrowLeft => self.step(-1),
-                Key::C => self.new_at_next_hour(),
+                Key::C => {
+                    // near the top middle, unless the view shows the new event
+                    let c = ctx.content_rect().center_top();
+                    self.new_at_next_hour(Rect::from_min_size(pos2(c.x - 190.0, c.y + 130.0), vec2(1.0, 1.0)));
+                }
                 Key::R => self.refresh(),
                 Key::Slash => {
                     self.search.open = true;
@@ -1231,9 +1334,7 @@ impl App {
                 }
                 Key::E => {
                     if let Some(ev) = self.popup.as_ref().and_then(|p| self.find_event(&p.key)) {
-                        if self.writable(&ev) {
-                            self.open_edit(&ev);
-                        }
+                        self.actions.push(Action::Edit(ev.key())); // same rules as a double-click
                     }
                 }
                 _ => {}
@@ -1377,8 +1478,25 @@ impl App {
                         r.request_focus();
                         self.search.focus = false;
                     }
+                    if r.changed() {
+                        self.search_typed();
+                    }
                     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        self.popup = None;
                         self.run_search();
+                    }
+                    // look in all of Google Calendar once typing pauses
+                    if let Some(t) = self.search.typed_at {
+                        let wait = StdDuration::from_millis(600);
+                        let age = t.elapsed();
+                        if age >= wait {
+                            self.search.typed_at = None;
+                            if self.search.query.trim().chars().count() > 1 {
+                                self.run_search();
+                            }
+                        } else {
+                            ui.ctx().request_repaint_after(wait - age);
+                        }
                     }
                     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                         self.close_search();
@@ -1407,8 +1525,9 @@ impl App {
             let rect = r.rect;
             ui.painter().rect_stroke(rect, 16, Stroke::new(1.0, theme::mix(pal.line, pal.side, 0.3)), egui::StrokeKind::Outside);
         }
+        let at = r.rect;
         if r.on_hover_text("Create event (C)").clicked() {
-            self.new_at_next_hour();
+            self.new_at_next_hour(at);
         }
         ui.add_space(8.0);
         let plan = Button::new(RichText::new(format!("{}   Plan my days", icon::CLOCK)).size(13.0).color(pal.text))
@@ -1426,7 +1545,7 @@ impl App {
             View::Week | View::Day | View::FourDays => Some((a, b)),
             _ => None,
         };
-        if let Some(d) = views::mini_month(ui, "side", &mut self.mini, self.cursor, self.today, self.settings.week_starts_monday, pal, range, true) {
+        if let Some(d) = views::mini_month(ui, "side", &mut self.mini, self.cursor, self.today, self.settings.week_starts_monday, pal, range, true, None) {
             self.cursor = d;
             self.popup = None;
             self.close_search();
@@ -1701,7 +1820,7 @@ impl App {
         let age = t.at.elapsed();
         let life = StdDuration::from_secs(if t.undo.is_some() { 8 } else { 6 });
         if age > life {
-            self.toast = None;
+            self.drop_toast();
             return;
         }
         ctx.request_repaint_after(life - age);
@@ -1724,7 +1843,7 @@ impl App {
                             if undo.is_some() {
                                 ui.add_space(12.0);
                                 let b = Button::new(RichText::new("Undo").font(bold(14.0)).color(Color32::from_rgb(0xa8, 0xc7, 0xfa))).frame(false);
-                                if ui.add(b).clicked() {
+                                if ui.add(b).on_hover_text("Ctrl+Z").clicked() {
                                     do_undo = true;
                                 }
                             }
@@ -1741,7 +1860,7 @@ impl App {
                 self.undo(u);
             }
         } else if close {
-            self.toast = None;
+            self.drop_toast();
         }
     }
 
@@ -2172,6 +2291,8 @@ impl App {
                     ("S", "Settings"),
                     ("L", "Plan my days"),
                     ("?", "This list"),
+                    ("Ctrl+Z", "Undo the last change"),
+                    ("Ctrl+scroll", "Zoom the hours (day and week)"),
                     ("Esc", "Close"),
                     ("Ctrl+Enter", "Save in the editor"),
                 ];
@@ -2204,7 +2325,7 @@ impl App {
                     }
                 }
                 ui.add_space(6.0);
-                if let Some(d) = views::mini_month(ui, "goto", month, self.cursor, self.today, self.settings.week_starts_monday, pal, None, true) {
+                if let Some(d) = views::mini_month(ui, "goto", month, self.cursor, self.today, self.settings.week_starts_monday, pal, None, true, None) {
                     self.go_to(d);
                     keep = false;
                 }
@@ -2273,89 +2394,112 @@ impl App {
                 }
             });
         });
-        let max_h = (ui.ctx().content_rect().height() - 170.0).clamp(200.0, 640.0);
-        egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for (t, label) in [(SettingsTab::General, "General"), (SettingsTab::Notifications, "Notifications"), (SettingsTab::Account, "Account")] {
+                let sel = self.settings_tab == t;
+                let b = Button::new(RichText::new(label).size(13.0).color(if sel { pal.on_accent } else { pal.text }))
+                    .fill(if sel { pal.accent } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0, if sel { pal.accent } else { pal.line }))
+                    .corner_radius(CornerRadius::same(15))
+                    .min_size(vec2(84.0, 30.0));
+                if ui.add(b).clicked() {
+                    self.settings_tab = t;
+                }
+            }
+        });
+        ui.add_space(2.0);
+        let tab = self.settings_tab;
+        // the same height on every tab, so the dialog doesn't jump
+        let h = (ui.ctx().content_rect().height() - 210.0).clamp(200.0, 560.0);
+        egui::ScrollArea::vertical().id_salt(("settings", tab as u8)).max_height(h).min_scrolled_height(h).auto_shrink([false, false]).show(ui, |ui| {
             let section = |ui: &mut egui::Ui, t: &str| {
                 ui.add_space(10.0);
                 ui.label(RichText::new(t).font(bold(15.0)).color(pal.accent));
                 ui.add_space(2.0);
             };
 
-            section(ui, "Notifications");
-            let mut on = self.settings.notifications;
-            if ui.checkbox(&mut on, "Desktop notifications for event reminders").changed() {
-                self.settings.notifications = on;
-                self.settings.save();
+            if tab == SettingsTab::Notifications {
+                ui.add_space(10.0);
+                let mut on = self.settings.notifications;
+                if ui.checkbox(&mut on, "Desktop notifications for event reminders").changed() {
+                    self.settings.notifications = on;
+                    self.settings.save();
+                    if !self.demo {
+                        std::thread::spawn(move || notify::apply(on));
+                    }
+                }
+                ui.label(
+                    RichText::new("Arrive even when this window is closed: a tiny background helper (no window, a few MB of RAM) runs in the tray and starts with Windows. Uncheck to turn it off and remove it from startup.")
+                        .size(12.0)
+                        .color(pal.dim),
+                );
+                ui.add_enabled_ui(self.settings.notifications, |ui| {
+                    changed |= self.notification_look_ui(ui);
+                });
                 if !self.demo {
-                    std::thread::spawn(move || notify::apply(on));
+                    let running = notify::agent_running();
+                    ui.label(
+                        RichText::new(if running { "● Background helper is running" } else { "○ Background helper is not running" })
+                            .size(12.0)
+                            .color(if running { Color32::from_rgb(0x1e, 0x8e, 0x3e) } else { pal.dim }),
+                    );
+                    ui.ctx().request_repaint_after(StdDuration::from_secs(1));
                 }
             }
-            ui.label(
-                RichText::new("Arrive even when this window is closed: a tiny background helper (no window, a few MB of RAM) runs in the tray and starts with Windows. Uncheck to turn it off and remove it from startup.")
-                    .size(12.0)
-                    .color(pal.dim),
-            );
-            ui.add_enabled_ui(self.settings.notifications, |ui| {
-                changed |= self.notification_look_ui(ui);
-            });
-            if !self.demo {
-                let running = notify::agent_running();
-                ui.label(
-                    RichText::new(if running { "● Background helper is running" } else { "○ Background helper is not running" })
-                        .size(12.0)
-                        .color(if running { Color32::from_rgb(0x1e, 0x8e, 0x3e) } else { pal.dim }),
-                );
-                ui.ctx().request_repaint_after(StdDuration::from_secs(1));
-            }
 
-            section(ui, "View options");
-            changed |= ui.checkbox(&mut self.settings.show_weekends, "Show weekends").changed();
-            changed |= ui.checkbox(&mut self.settings.show_declined, "Show declined events").changed();
-            changed |= ui.checkbox(&mut self.settings.week_numbers, "Show week numbers").changed();
-            changed |= ui.checkbox(&mut self.settings.week_starts_monday, "Start week on Monday").changed();
-            changed |= ui.checkbox(&mut self.settings.use_24h, "24-hour time").changed();
-            ui.horizontal(|ui| {
-                ui.label("Default event duration");
-                let mut d = self.settings.default_duration;
-                ComboBox::from_id_salt("dur").selected_text(fmt_duration(d as i64)).show_ui(ui, |ui| {
-                    for m in [15, 30, 45, 60, 90, 120] {
-                        ui.selectable_value(&mut d, m, fmt_duration(m as i64));
+            if tab == SettingsTab::General {
+                section(ui, "View options");
+                changed |= ui.checkbox(&mut self.settings.show_weekends, "Show weekends").changed();
+                changed |= ui.checkbox(&mut self.settings.show_declined, "Show declined events").changed();
+                changed |= ui.checkbox(&mut self.settings.week_numbers, "Show week numbers").changed();
+                changed |= ui.checkbox(&mut self.settings.week_starts_monday, "Start week on Monday").changed();
+                changed |= ui.checkbox(&mut self.settings.use_24h, "24-hour time").changed();
+                ui.horizontal(|ui| {
+                    ui.label("Default event duration");
+                    let mut d = self.settings.default_duration;
+                    ComboBox::from_id_salt("dur").selected_text(fmt_duration(d as i64)).show_ui(ui, |ui| {
+                        for m in [15, 30, 45, 60, 90, 120] {
+                            ui.selectable_value(&mut d, m, fmt_duration(m as i64));
+                        }
+                    });
+                    if d != self.settings.default_duration {
+                        self.settings.default_duration = d;
+                        changed = true;
                     }
                 });
-                if d != self.settings.default_duration {
-                    self.settings.default_duration = d;
+                ui.horizontal(|ui| {
+                    ui.label("Hour height");
+                    changed |= ui.add(egui::Slider::new(&mut self.settings.hour_height, 32.0..=120.0).show_value(false)).on_hover_text("Also: hold Ctrl and scroll in the day or week view").changed();
+                });
+
+                section(ui, "Theme");
+                let before = self.settings.theme;
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.settings.theme, ThemePref::System, "Device default");
+                    ui.radio_value(&mut self.settings.theme, ThemePref::Light, "Light");
+                    ui.radio_value(&mut self.settings.theme, ThemePref::Dark, "Dark");
+                });
+                if before != self.settings.theme {
+                    apply_theme(ui.ctx(), self.settings.theme);
                     changed = true;
                 }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Hour height");
-                changed |= ui.add(egui::Slider::new(&mut self.settings.hour_height, 32.0..=120.0).show_value(false)).changed();
-            });
-
-            section(ui, "Theme");
-            let before = self.settings.theme;
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut self.settings.theme, ThemePref::System, "Device default");
-                ui.radio_value(&mut self.settings.theme, ThemePref::Light, "Light");
-                ui.radio_value(&mut self.settings.theme, ThemePref::Dark, "Dark");
-            });
-            if before != self.settings.theme {
-                apply_theme(ui.ctx(), self.settings.theme);
-                changed = true;
             }
 
-            section(ui, "Account");
-            if let Some(c) = self.calendars.iter().find(|c| c.primary) {
-                ui.label(RichText::new(&c.id).color(pal.dim));
-                if let Some(tz) = &c.time_zone {
-                    ui.label(RichText::new(format!("Time zone: {tz}")).size(12.0).color(pal.dim));
+            if tab == SettingsTab::Account {
+                ui.add_space(10.0);
+                if let Some(c) = self.calendars.iter().find(|c| c.primary) {
+                    ui.label(RichText::new(&c.id).color(pal.dim));
+                    if let Some(tz) = &c.time_zone {
+                        ui.label(RichText::new(format!("Time zone: {tz}")).size(12.0).color(pal.dim));
+                    }
                 }
+                if !self.demo && ui.button("Sign out").clicked() {
+                    sign_out = true;
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Data folder: {}", config::data_dir().display())).size(11.0).color(pal.dim));
             }
-            if !self.demo && ui.button("Sign out").clicked() {
-                sign_out = true;
-            }
-            ui.add_space(4.0);
-            ui.label(RichText::new(format!("Data folder: {}", config::data_dir().display())).size(11.0).color(pal.dim));
         });
         if changed {
             self.settings.save();
@@ -2558,7 +2702,10 @@ impl crate::backend::App for App {
         self.was_typing = ctx.text_edit_focused();
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, window: Option<config::WindowPlace>) {
+        if window.is_some() {
+            self.settings.window = window;
+        }
         self.settings.save();
         self.save_cache();
     }

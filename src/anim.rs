@@ -68,7 +68,9 @@ pub fn page<R>(ui: &mut Ui, view: u32, period: i64, add: impl FnOnce(&mut Ui) ->
     ctx.data_mut(|d| d.insert_temp(key, state));
     let t = progress(&ctx, state.2);
     if t >= 1.0 {
-        return add(ui);
+        // in a scope here too: scroll areas are remembered by the ui they are in, so without
+        // it the scroll position set during the transition would be lost at its end
+        return ui.scope(add).inner;
     }
     let layer = ui.layer_id();
     let first = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));

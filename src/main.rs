@@ -52,7 +52,7 @@ fn main() {
         .with_inner_size([1240.0, 820.0])
         .with_min_inner_size([640.0, 460.0])
         .with_icon(egui::IconData { rgba, width, height });
-    if let Err(e) = backend::run(viewport, app::App::new) {
+    if let Err(e) = backend::run(viewport, config::Settings::load().window, app::App::new) {
         eprintln!("{e}");
     }
 }

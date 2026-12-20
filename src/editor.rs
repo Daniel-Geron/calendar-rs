@@ -215,15 +215,6 @@ impl App {
         }
     }
 
-    pub fn open_new(&mut self, start: DateTime<Local>, end: DateTime<Local>, all_day: bool) {
-        let Some(cal) = self.default_cal() else {
-            self.notify("You don't have a calendar you can add events to.".into());
-            return;
-        };
-        self.popup = None;
-        self.editor = Some(self.blank_editor(cal, start, end, all_day));
-    }
-
     fn editor_from(&self, ev: &Event) -> Editor {
         let mut e = self.blank_editor(ev.cal_id.clone(), ev.start, ev.end, ev.all_day);
         e.title = ev.title.clone();
@@ -633,6 +624,7 @@ impl App {
             save = true;
         }
         if save {
+            self.forget_undo(); // saving may offer its own
             keep = !self.save_editor(&mut ed);
         }
         if keep {
@@ -662,7 +654,7 @@ impl App {
         ed.uploading = 0; // an upload that was running had nowhere to go
         let open = self.editor.take().map(|e| (e, None)).or(self.quick.take().map(|q| (q.ed, Some(q.anchor))));
         match card {
-            Some(anchor) => self.quick = Some(crate::quick::Quick { ed, anchor, opened: self.frame_nr }),
+            Some(anchor) => self.quick = Some(crate::quick::Quick { ed, anchor, opened: self.frame_nr, reveal: false }),
             None => self.editor = Some(ed),
         }
         if let Some((e, card)) = open {
@@ -718,7 +710,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width(220.0);
                     let sel = if ed.picker == 1 { ed.sd } else { ed.ed };
-                    if let Some(d) = views::mini_month(ui, "editor", &mut ed.picker_month, sel, self.today, monday, pal, None, true) {
+                    if let Some(d) = views::mini_month(ui, "editor", &mut ed.picker_month, sel, self.today, monday, pal, None, true, None) {
                         if ed.picker == 1 {
                             let delta = d - ed.sd;
                             ed.sd = d;
@@ -1097,7 +1089,7 @@ impl App {
                     ui.add_space(30.0);
                     ui.vertical(|ui| {
                         ui.set_width(220.0);
-                        if let Some(nd) = views::mini_month(ui, "until", &mut ed.picker_month, d, self.today, monday, pal, None, true) {
+                        if let Some(nd) = views::mini_month(ui, "until", &mut ed.picker_month, d, self.today, monday, pal, None, true, None) {
                             if let Some(r) = ed.rule.as_mut() {
                                 r.end = End::Until(nd.max(sd));
                             }
@@ -1174,6 +1166,9 @@ impl App {
         }
         if let Some(i) = remove {
             ed.guests.remove(i);
+        }
+        if ed.guests.is_empty() {
+            return; // nothing to set permissions for
         }
         ui.add_space(10.0);
         ui.label(RichText::new("Guest permissions").font(bold(13.0)));

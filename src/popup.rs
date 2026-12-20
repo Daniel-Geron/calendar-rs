@@ -415,7 +415,7 @@ fn register_class() {
         };
         RegisterClassW(&wc);
     }
-    ICON.with(|i| i.set(crate::notify::make_icon()));
+    ICON.with(|i| i.set(crate::notify::make_icon(64)));
 }
 
 /// Shows a popup. `sound`: play the reminder sound from the settings.

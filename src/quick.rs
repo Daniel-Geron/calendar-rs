@@ -17,6 +17,8 @@ pub struct Quick {
     /// Where the draft is on screen (updated by the view that draws it).
     pub anchor: Rect,
     pub opened: u64,
+    /// Scroll the draft into view (it was made with Create, not by clicking the grid).
+    pub reveal: bool,
 }
 
 impl App {
@@ -27,7 +29,7 @@ impl App {
         };
         self.popup = None;
         self.close_quick();
-        self.quick = Some(Quick { ed: self.blank_editor(cal, start, end, all_day), anchor, opened: self.frame_nr });
+        self.quick = Some(Quick { ed: self.blank_editor(cal, start, end, all_day), anchor, opened: self.frame_nr, reveal: false });
     }
 
     /// Closes the card; what was typed in it can be brought back with Undo.
@@ -169,6 +171,9 @@ impl App {
             }
             self.editor = Some(q.ed);
             return;
+        }
+        if save {
+            self.forget_undo(); // saving may offer its own
         }
         if save && self.save_editor(&mut q.ed) {
             return;

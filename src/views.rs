@@ -52,20 +52,26 @@ fn draw_text_centered(p: &Painter, text: &str, f: FontId, color: Color32, r: Rec
 /// The app logo: a little calendar page with today's date.
 pub fn logo(ui: &mut egui::Ui, size: f32, day: u32) {
     let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    // drawn at the exact pixel size, once
+    let ppp = ui.ctx().pixels_per_point();
+    let n = (size * ppp).round().max(16.0) as usize;
+    let key = Id::unique(("logo", n));
+    let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(key)).unwrap_or_else(|| {
+        let img = egui::ColorImage::from_rgba_unmultiplied([n, n], &crate::icon::page(n));
+        let t = ui.ctx().load_texture("logo", img, egui::TextureOptions::NEAREST);
+        ui.ctx().data_mut(|d| d.insert_temp(key, t.clone()));
+        t
+    });
+    let at = pos2((r.min.x * ppp).round() / ppp, (r.min.y * ppp).round() / ppp);
+    let r = Rect::from_min_size(at, egui::Vec2::splat(n as f32 / ppp));
     let p = ui.painter();
-    let page = r.shrink(size * 0.06);
-    let rad = (size * 0.14) as u8;
-    let blue = Color32::from_rgb(0x1a, 0x73, 0xe8);
-    p.rect_filled(page, rad, Color32::WHITE);
-    p.rect_stroke(page, rad, Stroke::new((size * 0.06).max(1.0), blue), StrokeKind::Inside);
-    let band = Rect::from_min_max(page.min, pos2(page.max.x, page.min.y + page.height() * 0.24));
-    p.rect_filled(band, egui::CornerRadius { nw: rad, ne: rad, sw: 0, se: 0 }, blue);
+    p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     p.text(
-        pos2(page.center().x, page.center().y + page.height() * 0.12),
+        pos2(r.center().x, r.top() + r.height() * 0.6),
         Align2::CENTER_CENTER,
         day.to_string(),
-        bold(size * 0.42),
-        blue,
+        bold(size * 0.44),
+        Color32::from_rgb(0x0f, 0x62, 0xc2),
     );
 }
 
@@ -82,6 +88,7 @@ pub fn mini_month(
     pal: Pal,
     range: Option<(NaiveDate, NaiveDate)>,
     arrows: bool,
+    busy: Option<&std::collections::HashMap<NaiveDate, usize>>,
 ) -> Option<NaiveDate> {
     let mut clicked = None;
     let cell = 30.0f32.min(ui.available_width() / 7.0);
@@ -159,7 +166,20 @@ pub fn mini_month(
             p.circle_filled(center, rad, pal.accent_soft);
         } else if resp.hovered() {
             p.circle_filled(center, rad, pal.hover);
+        } else if let Some(n) = busy.and_then(|b| b.get(&d)) {
+            // the more events, the stronger the color
+            let t = match n {
+                0..=2 => 0.13,
+                3..=5 => 0.26,
+                _ => 0.42,
+            };
+            p.circle_filled(center, rad, theme::mix(pal.bg, pal.accent, t));
         }
+        let resp = match busy.map(|b| b.get(&d).copied().unwrap_or(0)) {
+            Some(1) => resp.on_hover_text("1 event"),
+            Some(n) if n > 1 => resp.on_hover_text(format!("{n} events")),
+            _ => resp,
+        };
         let f = if d == today { bold(11.5) } else { font(11.5) };
         p.text(center, Align2::CENTER_CENTER, d.day().to_string(), f, txt);
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -401,7 +421,9 @@ impl App {
             p.rect_stroke(rect, 5, Stroke::new(1.5, theme::mix(base, Color32::BLACK, 0.25)), StrokeKind::Inside);
         }
         let tc = if declined || tentative { if pal.dark { theme::mix(base, Color32::WHITE, 0.35) } else { base } } else { theme::on_color(fill) };
-        let inner = rect.shrink2(vec2(6.0, 2.0));
+        // 15 minutes is barely a line high: smaller text, and no padding above and below
+        let tiny = rect.height() < 20.0;
+        let inner = rect.shrink2(vec2(6.0, if tiny { 0.0 } else { 2.0 }));
         if inner.width() < 4.0 {
             return;
         }
@@ -415,8 +437,8 @@ impl App {
         let time = fmt_time_range(&s, &e, h24);
         if rect.height() < 34.0 {
             let line = if bidi::starts_rtl(&title) { format!("{}, {title}", fmt_time(&s, h24)) } else { format!("{title}, {}", fmt_time(&s, h24)) };
-            let g = bidi::galley(&clip, &line, bold(12.0), tc, inner.width(), 1);
-            let y = inner.top() + (inner.height() - g.size().y).max(0.0) / 2.0;
+            let g = bidi::galley(&clip, &line, bold(if tiny { 10.5 } else { 12.0 }), tc, inner.width(), 1);
+            let y = inner.top() + (inner.height() - g.size().y) / 2.0;
             clip.galley(pos2(bidi::draw_x(&g, inner.left(), inner.right()), y), g, tc);
         } else {
             let rows = (((inner.height() - 16.0) / 16.0).floor() as usize).clamp(1, 4);
@@ -461,6 +483,30 @@ impl App {
             let clip = p.with_clip_rect(rect.intersect(p.clip_rect()));
             draw_text_centered(&clip, &label, bold(12.0), tc, rect.shrink2(vec2(6.0, 0.0)));
         }
+    }
+
+    /// Shows an event's full title and time when pointing at it, if its block cuts them off.
+    /// `parts`: the texts in the block, their fonts and the width each has.
+    fn full_text(&self, resp: egui::Response, p: &Painter, ev: &Event, parts: &[(String, FontId, f32)]) -> egui::Response {
+        if !resp.hovered() || self.popup.is_some() || self.quick.is_some() || self.drag.is_some() || self.day_drag.is_some() {
+            return resp;
+        }
+        let cut = parts.iter().any(|(t, f, w)| p.layout_no_wrap(t.clone(), f.clone(), Color32::WHITE).size().x > *w);
+        if !cut {
+            return resp;
+        }
+        let pal = self.pal;
+        let mut lines = vec![(ev.title_or_default(), bold(13.0), pal.text), (crate::app::describe_when(ev, self.settings.use_24h), font(12.0), pal.dim)];
+        if !ev.location.is_empty() {
+            lines.push((ev.location.clone(), font(12.0), pal.dim));
+        }
+        resp.on_hover_ui(|ui| {
+            for (t, f, c) in lines {
+                let g = bidi::galley(ui.painter(), &t, f, c, 300.0, 4);
+                let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+                ui.painter().galley(pos2(bidi::draw_x(&g, r.left(), r.right()), r.top()), g, c);
+            }
+        })
     }
 
     /// Ends a day-drag (month view / all-day strip) when the mouse is released.
@@ -582,6 +628,7 @@ impl App {
             }
             resp.context_menu(|ui| self.event_menu(ui, e));
             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let resp = self.full_text(resp, &p, e, &[(e.title_or_default(), bold(12.0), r.width() - 12.0)]);
             if resp.clicked() {
                 self.actions.push(Action::Popup(e.key(), r));
             }
@@ -620,14 +667,27 @@ impl App {
         p.hline(full.left()..=full.right(), strip.bottom(), Stroke::new(1.0, pal.line));
 
         // ---- scrollable hour grid
+        let old_hh = self.settings.hour_height;
+        let grid = ui.available_rect_before_wrap();
+        let zoom = ui.input(|i| i.zoom_delta()); // Ctrl + scroll, or a touchpad pinch
+        let zoom_at = (zoom != 1.0 && ui.rect_contains_pointer(grid)).then(|| ui.input(|i| i.pointer.hover_pos())).flatten();
+        if zoom_at.is_some() {
+            self.settings.hour_height = (old_hh * zoom).clamp(32.0, 120.0); // saved on exit
+        }
         let hh = self.settings.hour_height;
         let mut sa = egui::ScrollArea::vertical().id_salt(("grid", n)).auto_shrink([false, false]);
         if self.scroll_to_now {
             self.scroll_to_now = false;
             let m = if days.contains(&self.today) { minute_of_day(&Local::now()) as f32 / 60.0 - 2.0 } else { 7.0 };
-            sa = sa.vertical_scroll_offset((m.max(0.0)) * hh);
+            let end = (24.0 * hh + 8.0 - grid.height()).max(0.0);
+            sa = sa.vertical_scroll_offset((m.max(0.0) * hh).min(end));
+        } else if let Some(pos) = zoom_at {
+            // keep the time under the mouse where it is
+            let y = pos.y - grid.top();
+            sa = sa.vertical_scroll_offset(((self.grid_offset + y - 4.0) * hh / old_hh + 4.0 - y).max(0.0));
         }
-        sa.show(ui, |ui| self.grid_body(ui, days, &events, col_w));
+        let out = sa.show(ui, |ui| self.grid_body(ui, days, &events, col_w));
+        self.grid_offset = out.state.clamped_offset().y;
     }
 
     fn grid_body(&mut self, ui: &mut egui::Ui, days: &[NaiveDate], events: &[Event], col_w: f32) {
@@ -702,6 +762,18 @@ impl App {
                 Some(DragMode::Resize | DragMode::ResizeTop) => resp.on_hover_cursor(CursorIcon::ResizeVertical),
                 _ => resp.on_hover_cursor(CursorIcon::PointingHand),
             };
+            let w = r.width() - 12.0;
+            let title = ev.title_or_default();
+            let parts = if r.height() < 34.0 {
+                let f = bold(if r.height() < 20.0 { 10.5 } else { 12.0 });
+                vec![(format!("{title}, {}", fmt_time(&ev.start, h24)), f, w)]
+            } else {
+                let rows = ((r.height() - 20.0) / 16.0).floor().clamp(1.0, 4.0);
+                // wrapped lines break at words, so they hold a bit less than their full width
+                let room = if rows > 1.0 { w * rows * 0.85 } else { w };
+                vec![(title, bold(12.0), room), (fmt_time_range(&ev.start, &ev.end, h24), font(11.5), w)]
+            };
+            let resp = self.full_text(resp, &p, ev, &parts);
             resp.context_menu(|ui| self.event_menu(ui, ev));
             if resp.clicked() {
                 self.actions.push(Action::Popup(ev.key(), r));
@@ -742,6 +814,10 @@ impl App {
                     continue; // the drag ghost below shows it
                 }
                 self.draw_event_block(&p, r, ev, false, false);
+                if let Some(q) = self.quick.as_mut().filter(|q| q.reveal) {
+                    q.reveal = false;
+                    ui.scroll_to_rect(r.expand(20.0), None);
+                }
                 let modes = Edges::of(ev, *day, r, ev.cal_id != crate::tasks::TASKS_CAL);
                 modes.grips(&p, r, self.ev_color(ev));
                 self.set_draft_anchor(r);
@@ -1059,6 +1135,8 @@ impl App {
                     }
                     resp.context_menu(|ui| self.event_menu(ui, e));
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let before = if e.is_long() { 12.0 } else { 25.0 + p.layout_no_wrap(fmt_time(&e.start, h24), font(12.0), pal.dim).size().x };
+                    let resp = self.full_text(resp, &p, e, &[(e.title_or_default(), bold(12.0), r.width() - before)]);
                     if resp.clicked() {
                         self.actions.push(Action::Popup(e.key(), r));
                         consumed_click = true;
@@ -1102,11 +1180,21 @@ impl App {
     pub fn year_view(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
         let year = self.cursor.year();
-        egui::ScrollArea::vertical().id_salt("year").auto_shrink([false, false]).show(ui, |ui| {
+        let (a, b) = self.visible_range();
+        let busy = self.day_counts(a, b);
+        let w = ui.available_width();
+        let cols = if w > 1000.0 { 4 } else if w > 700.0 { 3 } else { 2 };
+        let cell_h = 260.0;
+        let mut sa = egui::ScrollArea::vertical().id_salt("year").auto_shrink([false, false]);
+        if self.scroll_to_now {
+            // start at the current month's row
+            self.scroll_to_now = false;
+            let end = ((12 / cols) as f32 * cell_h - ui.available_height()).max(0.0);
+            sa = sa.vertical_scroll_offset(((self.cursor.month0() as usize / cols) as f32 * cell_h).min(end));
+        }
+        sa.show(ui, |ui| {
             let w = ui.available_width();
-            let cols = if w > 1000.0 { 4 } else if w > 700.0 { 3 } else { 2 };
             let cell_w = w / cols as f32;
-            let cell_h = 260.0;
             let (area, _) = ui.allocate_exact_size(vec2(w, cell_h * (12 / cols + usize::from(12 % cols != 0)) as f32), Sense::hover());
             for m in 0..12u32 {
                 let (c, r) = ((m as usize) % cols, (m as usize) / cols);
@@ -1117,7 +1205,7 @@ impl App {
                 let mut month = NaiveDate::from_ymd_opt(year, m + 1, 1).unwrap();
                 let clicked = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                        mini_month(ui, &format!("year{m}"), &mut month, self.cursor, self.today, self.settings.week_starts_monday, pal, None, false)
+                        mini_month(ui, &format!("year{m}"), &mut month, self.cursor, self.today, self.settings.week_starts_monday, pal, None, false, Some(&busy))
                     })
                     .inner;
                 if let Some(d) = clicked {
@@ -1234,9 +1322,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(20.0);
             let label = if self.search.running {
-                "Searching…".to_string()
+                format!("Searching for “{}”…", self.search.last_query)
             } else {
-                format!("{} results for “{}”", results.len(), self.search.last_query)
+                format!("{} result{} for “{}”", results.len(), if results.len() == 1 { "" } else { "s" }, self.search.last_query)
             };
             ui.label(egui::RichText::new(label).size(17.0).color(pal.text));
             if self.search.running {

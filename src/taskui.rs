@@ -626,7 +626,7 @@ impl App {
                 ui.add_space(30.0);
                 ui.vertical(|ui| {
                     ui.set_width(220.0);
-                    if let Some(d) = views::mini_month(ui, "task_ed", &mut ed.picker_month, ed.sd, self.today, monday, pal, None, true) {
+                    if let Some(d) = views::mini_month(ui, "task_ed", &mut ed.picker_month, ed.sd, self.today, monday, pal, None, true, None) {
                         ed.sd = d;
                         ed.ed = d;
                         ed.picker = 0;

@@ -36,9 +36,10 @@ fn set(key: &str, name: Option<&str>, value: &str) {
 /// Cheap and idempotent; called whenever the helper starts.
 pub fn register() {
     let icon = crate::config::data_dir().join("icon.png");
-    if !icon.exists() {
-        let (rgba, w, h) = crate::icon::rgba(128);
-        let _ = std::fs::write(&icon, crate::icon::png(&rgba, w, h));
+    let (rgba, w, h) = crate::icon::rgba(128);
+    let png = crate::icon::png(&rgba, w, h);
+    if std::fs::read(&icon).ok().as_deref() != Some(&png[..]) {
+        let _ = std::fs::write(&icon, png); // also replaces the picture from older versions
     }
     let key = format!(r"Software\Classes\AppUserModelId\{AUMID}");
     set(&key, Some("DisplayName"), "Calendar");

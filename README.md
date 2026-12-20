@@ -46,8 +46,12 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 - **Day, 4 days, Week, Month, Year and Schedule** views, a mini month calendar, optional week numbers, and per-calendar show/hide (right-click a calendar for "Display this only" and its color)
 - Overlapping events laid out side by side, all-day and multi-day bars, and a red "now" line
 - **Click or drag on empty space** to add an event right there: a block appears with a small card for the title (Enter saves, **More options** opens the full editor). Drag the block or its edges to change its time before saving. **Drag an event** to move it, or drag its top or bottom edge to stretch it. All-day events and month-view chips can be dragged to other days. Times snap to 15 minutes.
-- **Undo** for deletes and moves (from the toast at the bottom left), and for closing the editor without saving: click outside it (or outside the small card) to go back, and Undo brings back what you typed
+- **Undo** for deletes and moves (from the toast at the bottom left, or `Ctrl+Z` for five minutes after), and for closing the editor without saving: click outside it (or outside the small card) to go back, and Undo brings back what you typed
 - **Double-click** an event or task to open the full editor
+- Point at an event whose name is cut off to see its full title, time and place
+- **Zoom the hours** with `Ctrl` + scroll in the day and week views
+- The **Year** view shades each day by how many events it has
+- The window opens where you left it, at the same size
 - Right-click any event for Edit / Duplicate / Delete / Open in Google Calendar / color
 - Event popup: time, repeat rule, location (opens in Maps), Google Meet join button, guests and their responses, description, notifications, calendar, and **RSVP** (Yes / No / Maybe)
 - Full editor, like Google's "More options" page:
@@ -58,11 +62,11 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
   - **notifications**: the calendar defaults, or up to 5 custom popup and email reminders
   - **guests**: add or remove guests, mark them optional, and set permissions (modify, invite others, see guest list). Invitations and updates are emailed.
   - busy/free, visibility (default, public or private), calendar (moving between calendars), color, location, description
-- **Search** (`/`) across all visible calendars and your tasks, two years back and ahead
+- **Search** (`/`) as you type, across all visible calendars and your tasks, two years back and ahead
 - **Go to date** (`G`, or click the month title)
 - **Create a new calendar** or **subscribe** to one by ID or email (the + next to "Other calendars")
 - Settings (`S`): notifications, weekends, declined events, week numbers, week start, 12/24h, default event duration, hour height, theme, sign out
-- Google Calendar keyboard shortcuts: `T` today, `D` `X` `W` `M` `Y` `A` views, `J`/`K` (or arrows) next/previous, `C` create, `E` edit, `Del` delete, `/` search, `G` go to date, `R` refresh, `S` settings, `L` plan my days, `?` list of shortcuts
+- Google Calendar keyboard shortcuts: `T` today, `D` `X` `W` `M` `Y` `A` views, `J`/`K` (or arrows) next/previous, `C` create, `E` edit, `Del` delete, `/` search, `G` go to date, `R` refresh, `S` settings, `L` plan my days, `Ctrl+Z` undo, `?` list of shortcuts
 - **Smooth transitions**: dialogs and popups fade and grow in, the calendar slides when you go to the next or previous week, views fade when you switch, and the sidebar slides open and closed. Each takes about a sixth of a second, and nothing is redrawn once it ends.
 - Links in event descriptions are clickable, including ones hidden behind link text (only web links open)
 - **Right-to-left text** (Hebrew, Arabic), including lines that mix Hebrew with English and numbers, using the Unicode bidi algorithm. In text boxes, clicking, dragging, ←/→ and the selection highlight follow the text as it appears on screen

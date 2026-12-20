@@ -26,36 +26,6 @@ fn entry(out: &mut Vec<u8>, kind: u16, id: u16, flags: u16, data: &[u8]) {
     }
 }
 
-/// The icon drawn 4× larger and averaged down, for smooth edges.
-fn smooth(size: usize) -> Vec<u8> {
-    let k = 4;
-    let (big, _, _) = icon::rgba(size * k);
-    let mut out = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let mut acc = [0u32; 4];
-            for dy in 0..k {
-                for dx in 0..k {
-                    let i = ((y * k + dy) * size * k + x * k + dx) * 4;
-                    let a = big[i + 3] as u32;
-                    for c in 0..3 {
-                        acc[c] += big[i + c] as u32 * a;
-                    }
-                    acc[3] += a;
-                }
-            }
-            let o = (y * size + x) * 4;
-            if acc[3] > 0 {
-                for c in 0..3 {
-                    out[o + c] = (acc[c] / acc[3]) as u8;
-                }
-                out[o + 3] = (acc[3] / (k * k) as u32) as u8;
-            }
-        }
-    }
-    out
-}
-
 fn main() {
     println!("cargo:rerun-if-changed=src/icon.rs");
     println!("cargo:rerun-if-changed=build.rs");
@@ -70,7 +40,7 @@ fn main() {
     let sizes = [16usize, 20, 24, 32, 40, 48, 64, 128, 256];
     group.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
     for (i, &size) in sizes.iter().enumerate() {
-        let png = icon::png(&smooth(size), size as u32, size as u32);
+        let png = icon::png(&icon::rgba(size).0, size as u32, size as u32);
         let id = i as u16 + 1;
         entry(&mut res, RT_ICON, id, 0x1010, &png);
         let dim = if size >= 256 { 0 } else { size as u8 };

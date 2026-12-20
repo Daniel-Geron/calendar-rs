@@ -1,6 +1,7 @@
 //! Minimal native runner: winit window + egui-winit input + CPU rendering via softbuffer (GDI).
 //! Replaces eframe so that no OpenGL/Direct3D driver gets loaded into the process.
 
+use crate::config::WindowPlace;
 use crate::raster::{self, Target, Textures};
 use egui::{ViewportBuilder, ViewportId};
 use std::num::NonZeroU32;
@@ -15,7 +16,7 @@ pub trait App {
     /// Non-UI work (draining channels, timers). Called before every `ui`.
     fn logic(&mut self, ctx: &egui::Context);
     fn ui(&mut self, ui: &mut egui::Ui);
-    fn on_exit(&mut self) {}
+    fn on_exit(&mut self, _window: Option<WindowPlace>) {}
 }
 
 enum UserEvent {
@@ -32,6 +33,8 @@ struct Gfx {
 struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
     ctx: egui::Context,
     builder: ViewportBuilder,
+    /// Where to put the window (where it was last time).
+    place: Option<WindowPlace>,
     make: Option<F>,
     app: Option<A>,
     gfx: Option<Gfx>,
@@ -40,8 +43,12 @@ struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
     clear_color: u32,
 }
 
-pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, make: F) -> Result<(), String> {
-    let builder = test_placement(builder);
+pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, place: Option<WindowPlace>, make: F) -> Result<(), String> {
+    let place = place.filter(|_| std::env::var_os("UI_TEST_POS").is_none());
+    let mut builder = test_placement(builder);
+    if place.is_some() {
+        builder = builder.with_visible(false); // shown once it is in place
+    }
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| e.to_string())?;
@@ -58,6 +65,7 @@ pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, mak
     let mut runner = Runner {
         ctx,
         builder,
+        place,
         make: Some(make),
         app: None,
         gfx: None,
@@ -145,6 +153,9 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
                 return;
             }
         };
+        if let Some(p) = self.place.take() {
+            restore_place(&window, p);
+        }
         let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
         let state = egui_winit::State::new(
@@ -173,7 +184,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
             }
             WindowEvent::CloseRequested => {
                 if let Some(app) = self.app.as_mut() {
-                    app.on_exit();
+                    app.on_exit(current_place(&gfx.window));
                 }
                 el.exit();
                 return;
@@ -213,6 +224,52 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
             None => el.set_control_flow(ControlFlow::Wait),
         }
     }
+}
+
+fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as _),
+        _ => None,
+    }
+}
+
+/// The window's position and size (those it goes back to, when it is maximized or minimized).
+fn current_place(window: &Window) -> Option<WindowPlace> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let h = hwnd(window)?;
+    unsafe {
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(h, &mut wp) == 0 {
+            return None;
+        }
+        let r = wp.rcNormalPosition;
+        let minimized = wp.showCmd == SW_SHOWMINIMIZED as u32;
+        let maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32 || (minimized && wp.flags & WPF_RESTORETOMAXIMIZED != 0);
+        Some(WindowPlace { left: r.left, top: r.top, right: r.right, bottom: r.bottom, maximized })
+    }
+}
+
+/// Puts a still-hidden window where it was and shows it. Windows moves it back on screen if
+/// that monitor is gone.
+fn restore_place(window: &Window, p: WindowPlace) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if let Some(h) = hwnd(window).filter(|_| p.right - p.left >= 200 && p.bottom - p.top >= 150) {
+        unsafe {
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            wp.showCmd = SW_HIDE as u32;
+            wp.rcNormalPosition = windows_sys::Win32::Foundation::RECT { left: p.left, top: p.top, right: p.right, bottom: p.bottom };
+            // twice: moving to a monitor with another scale resizes the window the first time
+            SetWindowPlacement(h, &wp);
+            SetWindowPlacement(h, &wp);
+        }
+        if p.maximized {
+            window.set_maximized(true);
+        }
+    }
+    window.set_visible(true);
 }
 
 /// For automated testing only: `UI_TEST_POS=x,y` opens the window at that screen point

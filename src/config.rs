@@ -282,9 +282,20 @@ fn default_labels() -> Vec<Label> {
         .collect()
 }
 
+/// Where the window was when it was closed (screen pixels, its size when not maximized).
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
+pub struct WindowPlace {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub maximized: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub window: Option<WindowPlace>,
     pub view: View,
     pub week_starts_monday: bool,
     pub use_24h: bool,
@@ -332,6 +343,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            window: None,
             view: View::Week,
             week_starts_monday: false,
             use_24h: false,

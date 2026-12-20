@@ -184,6 +184,8 @@ struct Shared {
 struct Agent {
     hwnd: HWND,
     icon: HICON,
+    /// Larger copy for notification balloons.
+    big: HICON,
     shared: Arc<Shared>,
     wake: mpsc::Sender<()>,
     fired: HashMap<String, i64>,
@@ -298,6 +300,14 @@ fn describe(ev: &Event, h24: bool) -> String {
 }
 
 pub(crate) fn open_app() {
+    // one click can produce several "open" messages; start the app only once per second
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if let Ok(mut last) = LAST.lock() {
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).spawn();
     }
@@ -336,13 +346,16 @@ unsafe fn show_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, sound: 
     }
 }
 
-pub(crate) fn make_icon() -> HICON {
-    let (rgba, w, h) = crate::icon::rgba(64);
+/// The app icon as an HICON, `size` pixels square, or the tray size when `size` is 0
+/// (drawn at that size so the tray icon stays crisp instead of being shrunk).
+pub(crate) fn make_icon(size: usize) -> HICON {
+    let size = if size == 0 { (unsafe { GetSystemMetrics(SM_CXSMICON) }).clamp(16, 64) as usize } else { size };
+    let (rgba, w, h) = crate::icon::rgba(size);
     let mut bgra = rgba.clone();
     for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
-    let and_mask = vec![0u8; (w * h / 8) as usize];
+    let and_mask = vec![0u8; (w as usize).div_ceil(16) * 2 * h as usize]; // rows are WORD-aligned
     unsafe {
         CreateIcon(GetModuleHandleW(std::ptr::null()), w as i32, h as i32, 1, 32, and_mask.as_ptr(), bgra.as_ptr())
     }
@@ -418,7 +431,7 @@ fn notify_user(a: &Agent, c: crate::popup::Content, settings: &Settings) {
     let system_sound = settings.notify_sound && settings.notify_sound_kind == NotifySound::Windows;
     let t = crate::toast::Toast { title: &c.title, lines: &c.lines, join: c.join.as_deref(), sound: system_sound, snooze: settings.snooze_minutes, reminder: c.reminder };
     if crate::toast::show(&t).is_err() {
-        unsafe { show_balloon(a.hwnd, a.icon, &c.title, &c.lines.join("\n"), system_sound) };
+        unsafe { show_balloon(a.hwnd, a.big, &c.title, &c.lines.join("\n"), system_sound) };
     }
     if settings.notify_sound && !system_sound {
         crate::sound::play(settings, false);
@@ -494,7 +507,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_TIMER => tick(a),
             WM_TRAY => match (lp & 0xffff) as u32 {
-                WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => open_app(),
+                // with NOTIFYICON_VERSION_4 a click arrives as NIN_SELECT *and* WM_LBUTTONUP,
+                // so only NIN_SELECT counts (handling both opened the window twice)
+                NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => open_app(),
                 WM_CONTEXTMENU | WM_RBUTTONUP => menu = Some(a.paused_until.is_some_and(|t| Instant::now() < t)),
                 _ => {}
             },
@@ -622,13 +637,14 @@ pub fn run_agent() {
         if hwnd.is_null() {
             return;
         }
-        let icon = make_icon();
+        let icon = make_icon(0);
         add_tray(hwnd, icon);
         let tc = wide("TaskbarCreated");
         AGENT.with(|cell| {
             *cell.borrow_mut() = Some(Agent {
                 hwnd,
                 icon,
+                big: make_icon(64),
                 shared,
                 wake: wake_tx,
                 fired: load_fired(),
@@ -658,14 +674,22 @@ pub fn claim_main_instance() -> bool {
         // the handle is deliberately never closed: it lives as long as the process
         let _ = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if GetLastError() == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            // Another live copy holds the mutex (Windows frees it when a process dies). It may
+            // still be starting up and not have its window yet, so wait a little for it.
             let class = wide("Window Class");
             let title = wide("Calendar");
-            let h = FindWindowW(class.as_ptr(), title.as_ptr());
-            if !h.is_null() {
-                ShowWindow(h, SW_RESTORE);
-                SetForegroundWindow(h);
-                return false;
+            for _ in 0..50 {
+                let h = FindWindowW(class.as_ptr(), title.as_ptr());
+                if !h.is_null() {
+                    if IsIconic(h) != 0 {
+                        ShowWindow(h, SW_RESTORE); // only when minimized: it would un-maximize too
+                    }
+                    SetForegroundWindow(h);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
+            return false;
         }
         true
     }
