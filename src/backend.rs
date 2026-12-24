@@ -2,7 +2,7 @@
 //! Replaces eframe so that no OpenGL/Direct3D driver gets loaded into the process.
 
 use crate::config::WindowPlace;
-use crate::raster::{self, Target, Textures};
+use crate::raster::{self, Canvas, Target, Textures};
 use egui::{ViewportBuilder, ViewportId};
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -16,7 +16,21 @@ pub trait App {
     /// Non-UI work (draining channels, timers). Called before every `ui`.
     fn logic(&mut self, ctx: &egui::Context);
     fn ui(&mut self, ui: &mut egui::Ui);
-    fn on_exit(&mut self, _window: Option<WindowPlace>) {}
+    /// The user closed the window.
+    fn on_close(&mut self, _window: Option<WindowPlace>) {}
+    /// It was closed `_waited` ago, and is gone from the screen. What now?
+    fn closed(&mut self, _waited: Duration) -> Closed {
+        Closed::Exit
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Closed {
+    Exit,
+    /// Something is still on its way: ask again in a moment.
+    Wait,
+    /// Show the window again: the user has to know something.
+    Show,
 }
 
 enum UserEvent {
@@ -28,6 +42,8 @@ struct Gfx {
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     state: egui_winit::State,
     info: egui::ViewportInfo,
+    /// How many frames a second the screen it's on shows.
+    hz: f32,
 }
 
 struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
@@ -39,8 +55,17 @@ struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
     app: Option<A>,
     gfx: Option<Gfx>,
     textures: Textures,
+    canvas: Canvas,
     next_repaint: Option<Instant>,
+    last_paint: Instant,
+    /// Draw the whole picture next time: a texture was replaced, which can change how anything
+    /// looks.
+    draw_all: bool,
+    /// Copy the whole picture to the window next time, not just what changed in it.
+    show_all: bool,
     clear_color: u32,
+    /// Since when the window is closed.
+    closed: Option<Instant>,
 }
 
 pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, place: Option<WindowPlace>, make: F) -> Result<(), String> {
@@ -70,8 +95,13 @@ pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, pla
         app: None,
         gfx: None,
         textures: Textures::default(),
+        canvas: Canvas::default(),
         next_repaint: None,
+        last_paint: Instant::now(),
+        draw_all: true,
+        show_all: true,
         clear_color: 0,
+        closed: None,
     };
     event_loop.run_app(&mut runner).map_err(|e| e.to_string())
 }
@@ -80,6 +110,8 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
     fn paint(&mut self) {
         let (Some(gfx), Some(app)) = (self.gfx.as_mut(), self.app.as_mut()) else { return };
         let window = gfx.window.clone();
+        let began = Instant::now();
+        self.last_paint = began;
         egui_winit::update_viewport_info(&mut gfx.info, &self.ctx, &window, false);
         let mut raw = gfx.state.take_egui_input(&window);
         raw.viewports.insert(ViewportId::ROOT, gfx.info.clone());
@@ -102,20 +134,30 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
 
         for (id, deltas) in &full.textures_delta.set {
             for delta in deltas {
+                self.draw_all |= delta.pos.is_none(); // (not when something is only added to it)
                 self.textures.set(*id, delta);
             }
         }
 
         let t0 = Instant::now();
+        let mut drawn = None;
         let size = window.inner_size();
         if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
             let prims = self.ctx.tessellate(full.shapes, full.pixels_per_point);
             if gfx.surface.resize(w, h).is_ok() {
                 if let Ok(mut buf) = gfx.surface.buffer_mut() {
-                    let mut target = Target { buf: &mut buf, w: size.width as usize, h: size.height as usize };
-                    raster::clear(&mut target, self.clear_color);
-                    raster::paint(&mut target, &self.textures, &prims, full.pixels_per_point);
-                    let _ = buf.present();
+                    let (w, h) = (size.width as usize, size.height as usize);
+                    let whole = [0, 0, w, h];
+                    let all = std::mem::take(&mut self.draw_all) || buf.age() != 1;
+                    let changed = self.canvas.changed(&prims, full.pixels_per_point, w, h, all);
+                    if let Some(area) = changed {
+                        let mut target = Target { buf: &mut buf, w, h };
+                        raster::paint(&mut target, &self.textures, &prims, full.pixels_per_point, self.clear_color, area);
+                    }
+                    let show = if std::mem::take(&mut self.show_all) || all || needs_whole_paint(&window) { Some(whole) } else { changed };
+                    let show: Vec<_> = show.and_then(damage).into_iter().collect();
+                    let _ = buf.present_with_damage(&show);
+                    drawn = changed;
                 }
             }
         }
@@ -123,21 +165,47 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         if std::env::var_os("GCAL_TRACE").is_some() {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::config::data_dir().join("trace.log")) {
-                let _ = writeln!(f, "{}x{} raster+present {:?}", size.width, size.height, t0.elapsed());
+                let _ = writeln!(f, "{}x{} ui {:?} draw {:?} {drawn:?}", size.width, size.height, t0 - began, t0.elapsed());
             }
         }
         for id in &full.textures_delta.free {
             self.textures.free(*id);
         }
         full.textures_delta.clear();
+        self.repaint_in(repaint_delay);
+    }
 
-        if repaint_delay.is_zero() {
-            window.request_redraw();
-        } else if repaint_delay < Duration::from_secs(3600 * 24) {
-            let t = Instant::now() + repaint_delay;
+    /// Asks for a frame after `delay`. Never more often than the screen can show them: mice
+    /// report up to a thousand moves a second.
+    fn repaint_in(&mut self, delay: Duration) {
+        let Some(gfx) = &self.gfx else { return };
+        if delay >= Duration::from_secs(3600 * 24) {
+            return;
+        }
+        let now = Instant::now();
+        let t = (now + delay).max(self.last_paint + Duration::from_secs_f32(1.0 / gfx.hz));
+        if t <= now {
+            gfx.window.request_redraw();
+        } else {
             self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
         }
     }
+}
+
+fn refresh_rate(window: &Window) -> f32 {
+    window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60.0, |r| r as f32 / 1000.0).clamp(30.0, 500.0)
+}
+
+/// The changed part of the picture, as the window system wants it.
+fn damage([l, t, r, b]: raster::Area) -> Option<softbuffer::Rect> {
+    let n = |v: usize| NonZeroU32::new(v as u32);
+    Some(softbuffer::Rect { x: l as u32, y: t as u32, width: n(r.checked_sub(l)?)?, height: n(b.checked_sub(t)?)? })
+}
+
+/// Windows lost (some of) what the window showed and wants it painted again.
+fn needs_whole_paint(window: &Window) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::GetUpdateRect;
+    hwnd(window).is_none_or(|h| unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) != 0 })
 }
 
 impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for Runner<A, F> {
@@ -172,46 +240,62 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
             self.app = Some(make(&self.ctx));
         }
         window.request_redraw();
-        self.gfx = Some(Gfx { window, surface, state, info });
+        let hz = refresh_rate(&window);
+        self.gfx = Some(Gfx { window, surface, state, info, hz });
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(gfx) = self.gfx.as_mut() else { return };
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Focused(true) | WindowEvent::ScaleFactorChanged { .. }) {
+            gfx.hz = refresh_rate(&gfx.window); // it may be on another screen now
+        }
         match &event {
             WindowEvent::RedrawRequested => {
                 self.paint();
                 return;
             }
             WindowEvent::CloseRequested => {
+                let place = current_place(&gfx.window);
+                gfx.window.set_visible(false);
                 if let Some(app) = self.app.as_mut() {
-                    app.on_exit(current_place(&gfx.window));
+                    app.on_close(place);
                 }
-                el.exit();
+                self.closed = Some(Instant::now()); // (see `about_to_wait`)
                 return;
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.show_all = true;
                 gfx.window.request_redraw();
             }
+            WindowEvent::Focused(_) | WindowEvent::Occluded(_) | WindowEvent::Moved(_) => self.show_all = true,
             _ => {}
         }
         let resp = gfx.state.on_window_event(&gfx.window, &event);
         if resp.repaint {
-            gfx.window.request_redraw();
+            self.repaint_in(Duration::ZERO);
         }
     }
 
     fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
         let UserEvent::Repaint(delay) = event;
-        let Some(gfx) = self.gfx.as_ref() else { return };
-        if delay.is_zero() {
-            gfx.window.request_redraw();
-        } else if delay < Duration::from_secs(3600 * 24) {
-            let t = Instant::now() + delay;
-            self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
-        }
+        self.repaint_in(delay);
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let (Some(since), Some(gfx), Some(app)) = (self.closed, &self.gfx, &mut self.app) {
+            // (starting the app again shows this window, see `notify::claim_main_instance`)
+            let back = gfx.window.is_visible() == Some(true);
+            match if back { Closed::Show } else { app.closed(since.elapsed()) } {
+                Closed::Exit => return el.exit(),
+                Closed::Wait => return el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(50))),
+                Closed::Show => {
+                    self.closed = None;
+                    self.show_all = true;
+                    gfx.window.set_visible(true);
+                    gfx.window.request_redraw();
+                }
+            }
+        }
         match self.next_repaint {
             Some(t) if Instant::now() >= t => {
                 self.next_repaint = None;

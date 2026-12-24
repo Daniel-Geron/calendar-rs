@@ -142,17 +142,28 @@ pub fn time_combo(ui: &mut egui::Ui, id: &str, v: &mut u32, base: Option<u32>, h
         .height(300.0)
         .show_ui(ui, |ui| {
             let start = base.map(|b| b + 15 - b % 15).unwrap_or(0);
+            let jump = just_opened(ui).then_some(*v / 15 * 15);
             for m in (start..24 * 60).step_by(15) {
                 let mut label = fmt_minutes(m, h24);
                 if let Some(b) = base {
                     label = format!("{label}  ({})", fmt_duration((m - b) as i64));
                 }
                 let r = ui.selectable_value(v, m, label);
-                if m == *v && ui.ctx().input(|i| i.pointer.any_pressed()) {
-                    r.scroll_to_me(Some(Align::Center));
+                if jump == Some(m) {
+                    ui.scroll_to_rect_animation(r.rect, Some(Align::Center), egui::style::ScrollAnimation::none());
                 }
             }
         });
+}
+
+/// True in the first frames `ui` (a dropdown's list) is on screen: time to scroll to what's
+/// chosen in it.
+pub fn just_opened(ui: &egui::Ui) -> bool {
+    let (key, now) = (ui.scope_id().with("opened"), ui.ctx().cumulative_frame_nr());
+    let first = ui.ctx().data(|d| d.get_temp::<(u64, u64)>(key)).filter(|(_, last)| now <= last + 1).map_or(now, |x| x.0);
+    ui.ctx().data_mut(|d| d.insert_temp(key, (first, now)));
+    // (the very first one only measures the list)
+    now <= first + 1
 }
 
 /// Rule lines of a series master (`recurrence` array).

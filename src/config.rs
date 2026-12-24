@@ -6,12 +6,33 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(test))]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(test)]
+    let base = test_dir();
     let dir = base.join("gcal-rs");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// Tests never read or write the real settings: each has a folder of its own, deleted when it ends.
+#[cfg(test)]
+fn test_dir() -> PathBuf {
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    thread_local! {
+        static DIR: Dir = Dir(std::env::temp_dir().join(format!("gcal-rs-test-{}-{:?}", std::process::id(), std::thread::current().id())));
+    }
+    DIR.with(|d| d.0.clone())
+}
+
+/// `gcal --demo`: made-up calendars, nothing saved. Tests always run like this.
+pub fn demo() -> bool {
+    cfg!(test) || std::env::args().any(|a| a == "--demo")
 }
 
 /// Writes a file so readers never see it half-written (the background helper reads these files
@@ -110,6 +131,33 @@ impl View {
             View::Year => "Y",
         }
     }
+}
+
+/// Dates from another calendar shown next to the usual ones (Google's "Alternate calendar").
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum AltCalendar {
+    Off,
+    /// In Hebrew letters: כ״ד כסלו
+    Hebrew,
+    /// With English month names: 24 Kislev
+    HebrewLatin,
+}
+
+impl AltCalendar {
+    pub fn label(self) -> &'static str {
+        match self {
+            AltCalendar::Off => "None",
+            AltCalendar::Hebrew => "Hebrew, in Hebrew letters",
+            AltCalendar::HebrewLatin => "Hebrew, English month names",
+        }
+    }
+}
+
+/// The custom view's lengths: 2 to 7 days, or 2 to 4 weeks (Google's "Set custom view").
+pub const CUSTOM_LENGTHS: [u32; 9] = [2, 3, 4, 5, 6, 7, 14, 21, 28];
+
+pub fn custom_label(days: u32) -> String {
+    if days >= 14 { format!("{} weeks", days / 7) } else { format!("{days} days") }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -338,6 +386,16 @@ pub struct Settings {
     pub notify_volume: u32,
     /// Repeat the sound until the reminder is snoozed or dismissed (popup style).
     pub notify_repeat: bool,
+    // ---- like Google Calendar's settings
+    pub alt_calendar: AltCalendar,
+    /// Windows time zone id shown as a second column of hours in the day and week views.
+    pub second_tz: Option<String>,
+    /// Windows time zone ids listed in the sidebar's world clock.
+    pub world_clock: Vec<String>,
+    /// Length of the custom view (the `X` view): days, see [`CUSTOM_LENGTHS`].
+    pub custom_days: u32,
+    /// "Speedy meetings": new events end 5 (up to 30 min) or 10 minutes early.
+    pub speedy: bool,
 }
 
 impl Default for Settings {
@@ -375,6 +433,11 @@ impl Default for Settings {
             notify_sound_file: String::new(),
             notify_volume: 80,
             notify_repeat: false,
+            alt_calendar: AltCalendar::Off,
+            second_tz: None,
+            world_clock: vec![],
+            custom_days: 4,
+            speedy: false,
         }
     }
 }

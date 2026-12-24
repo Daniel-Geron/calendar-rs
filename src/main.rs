@@ -6,14 +6,22 @@ mod app;
 mod auth;
 mod backend;
 mod bidi;
+mod clockui;
 mod config;
 mod demo;
 mod editor;
+mod hebcal;
 mod icon;
+mod importui;
+mod ics;
 mod model;
 mod notify;
 mod notifyui;
+mod plangrid;
 mod planner;
+mod plansave;
+#[cfg(test)]
+mod plantest;
 mod planui;
 mod popup;
 mod sound;
@@ -23,7 +31,10 @@ mod recur;
 mod tasks;
 mod taskui;
 mod toast;
+mod tz;
 mod theme;
+#[cfg(test)]
+mod uitest;
 mod views;
 
 fn main() {

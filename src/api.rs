@@ -178,18 +178,6 @@ impl Api {
         self.list_events(cal_id, &[("timeMin", min.to_rfc3339()), ("timeMax", max.to_rfc3339())])
     }
 
-    /// Events the day planner added (tagged with a private extended property).
-    pub fn planned_events(&self, cal_id: &str, min: DateTime<Utc>, max: DateTime<Utc>) -> Result<Vec<Event>, String> {
-        self.list_events(
-            cal_id,
-            &[
-                ("privateExtendedProperty", format!("{}=1", crate::planner::TAG)),
-                ("timeMin", min.to_rfc3339()),
-                ("timeMax", max.to_rfc3339()),
-            ],
-        )
-    }
-
     pub fn search(&self, cal_id: &str, q: &str, min: DateTime<Utc>, max: DateTime<Utc>) -> Result<Vec<Event>, String> {
         self.list_events(
             cal_id,
@@ -252,7 +240,15 @@ impl Api {
     pub fn restore(&self, ev: &Event) -> Result<Event, String> {
         match self.patch(&ev.cal_id, &ev.id, &json!({ "status": "confirmed" })) {
             Ok(e) => Ok(e),
-            Err(_) => self.insert(&ev.cal_id, &event_body(ev)),
+            // (it may have arrived: a copy would be one too many)
+            Err(e) if e.starts_with("Network error") => Err(e),
+            Err(_) => {
+                let mut body = event_body(ev);
+                if ev.planned {
+                    body["extendedProperties"] = json!({ "private": { crate::planner::TAG: "1" } });
+                }
+                self.insert(&ev.cal_id, &body)
+            }
         }
     }
 

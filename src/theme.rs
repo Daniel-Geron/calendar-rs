@@ -40,6 +40,12 @@ pub mod icon {
     pub const CIRCLE: &str = "\u{EA3A}";
     pub const CHECKED: &str = "\u{E73A}";
     pub const UPLOAD: &str = "\u{E898}";
+    pub const UP: &str = "\u{E70E}";
+    pub const DOWN: &str = "\u{E70D}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const REDO: &str = "\u{E7A6}";
+    pub const PINNED: &str = "\u{E840}";
+    pub const UNPINNED: &str = "\u{E718}";
 }
 
 #[derive(Clone, Copy)]

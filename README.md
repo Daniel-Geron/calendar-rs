@@ -2,14 +2,14 @@
 
 **A fast, tiny, native Windows client for Google Calendar and Google Tasks, written in Rust.**
 
-No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens instantly and idles at about **30 MB of RAM**, a small fraction of what a browser tab with the calendar uses.
+No Electron, no browser engine, no GPU driver: one ~13 MB `gcal.exe` that opens instantly and idles at about **30 MB of RAM**, a small fraction of what a browser tab with the calendar uses.
 
 <p align="center">
   <img src="docs/screenshots/week-light.png" alt="Week view in the light theme" width="49%">
   <img src="docs/screenshots/week-dark.png" alt="Week view in the dark theme" width="49%">
 </p>
 
-- 📅 Day, 4-day, week, month, year and schedule views, with drag-and-drop to create, move and resize events
+- 📅 Day, week, month, year, schedule and custom views, with drag-and-drop to create, move and resize events
 - ✅ Google Tasks in the calendar, with times, repeats and reminders, and any event can be turned into a task
 - 🔔 Windows notifications with Snooze and Join, even when the app is closed (the 3 MB background helper)
 - 🗓️ **Plan my days**: list what you like to do and every day gets a different mix, fitted around your events
@@ -43,7 +43,7 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 
 ## Features
 
-- **Day, 4 days, Week, Month, Year and Schedule** views, a mini month calendar, optional week numbers, and per-calendar show/hide (right-click a calendar for "Display this only" and its color)
+- **Day, Week, Month, Year, Schedule** and a **custom view** (2 to 7 days, or 2 to 4 weeks) views, a mini month calendar, optional week numbers, and per-calendar show/hide (right-click a calendar for "Display this only" and its color)
 - Overlapping events laid out side by side, all-day and multi-day bars, and a red "now" line with the current time beside it
 - **Click or drag on empty space** to add an event right there: a block appears with a small card for the title (Enter saves, **More options** opens the full editor). Drag the block or its edges to change its time before saving. **Drag an event** to move it, or drag its top or bottom edge to stretch it. All-day events and month-view chips can be dragged to other days. Times snap to 15 minutes.
 - **Undo** for deletes and moves (from the toast at the bottom left, or `Ctrl+Z` for five minutes after), and for closing the editor without saving: click outside it (or outside the small card) to go back, and Undo brings back what you typed
@@ -67,6 +67,11 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
   - busy/free, visibility (default, public or private), calendar (moving between calendars), color, location, description
 - **Search** (`/`) as you type, across all visible calendars and your tasks, two years back and ahead
 - **Go to date** (`G`, or click the month title)
+- **Hebrew dates** next to the usual ones (Settings → Alternate calendar), in Hebrew letters or with English month names
+- **World clock** in the sidebar and a **secondary time zone** as a second column of hours, using the time zones built into Windows
+- **Holiday calendars**: add a country's holidays, or Jewish, Christian, Muslim or Hindu holidays, from a list (the + next to "Other calendars")
+- **Import** the events in an .ics file (from Outlook, Apple Calendar or another account) into one of your calendars, repeating events included
+- **Email guests** from the event popup, and **Speedy meetings** (new events end 5 or 10 minutes early)
 - **Create a new calendar** or **subscribe** to one by ID or email (the + next to "Other calendars")
 - Settings (`S`): notifications, weekends, declined events, week numbers, week start, 24-hour time (the default) or AM/PM, default event duration, hour height, theme, sign out
 - Google Calendar keyboard shortcuts: `T` today, `D` `X` `W` `M` `Y` `A` views, `J`/`K` (or arrows) next/previous, `C` create, `E` edit, `Del` delete, `/` search, `G` go to date, `R` refresh, `S` settings, `L` plan my days, `Ctrl+Z` undo, `?` list of shortcuts
@@ -79,13 +84,15 @@ No Electron, no browser engine, no GPU driver: one ~9 MB `gcal.exe` that opens i
 
 ### Day planner
 
-**Plan my days** (under Create, or `L`) builds a schedule from what you want to do and adds it to your calendar.
+**Plan my days** (under Create, or `L`, or a right-click on a day) builds a schedule from what you want to do and adds it to your calendar. Your settings are on the left and the days on the right, with your events in them. The plan is made again whenever you change something.
 
-- **When:** a start day, how many days (1 to 62) and the hours of your day.
-- **What:** each activity has about how long it runs, how often it comes up (**every day**, **most days**, **some days** or **now and then**), a best time (morning, afternoon, evening or any) and a color. **Pick one of** takes an optional list, such as different games: each session is one of them, and every one comes up before any repeats. Activity names can be Hebrew.
-- **Every day is different:** which activities come up, how long they run (some days are fuller than others) and their order are picked at random. **Shuffle** rolls a new plan. To get exactly the hours you gave, turn off **Make each day different** under **More settings**.
-- **More settings:** the most hours to plan per day, session length, breaks, packed early or spread out, notifications, and whether to plan around your events. It plans around the events in your visible calendars (busy, timed and not declined) and skips time that has already passed.
-- Each day shows as a timeline. Click a session there to leave it out. **Add to calendar** creates the events in the calendar you pick, with a notification when each starts (or the calendar's defaults, or none). **Undo** in the toast removes them again and brings back anything they replaced. With **Replace what I planned before**, planning again deletes the upcoming events it added in those days instead of duplicating them. It never touches other events.
+- **When:** today, tomorrow, the next 7 days or any 1 to 62 days (and which weekdays), the hours of your day, and the most to plan per day.
+- **What:** each activity has a length, how often it comes up (**every day**, **most days**, **some days**, **now and then** or **on set days**), a time (morning, afternoon, evening, any, or **at a set time**, which is good for meals) and a color. **Pick one of** takes an optional list, such as different games: each session is one of them, and every one comes up before any repeats. Untick an activity to leave it out for now. Names can be Hebrew. Each one says how much of it was planned, or why it wasn't.
+- **Every day is different:** which activities come up, how long they run and their order are picked at random. **Shuffle** (`S`) makes another plan, for all days or just the one your mouse is over. To get exactly the lengths you gave, turn off **Make each day different** under **More settings**.
+- **Change it by hand:** drag a session to move it (also to another day), pull its edge to stretch it, click it for its menu, and click or drag over a free time to add something there. What was in the way moves aside. What you changed stays when you shuffle. `Ctrl+Z` and `Ctrl+Y` undo and redo everything.
+- **Around your events:** it plans around the events in your visible calendars (busy, timed and not declined) and tasks with a time, and skips time that has already passed. When something changes in your calendar, the plan makes room for it.
+- **Add to calendar** creates the events in the calendar you pick, with a notification when each starts (or the calendar's defaults, or none). **Undo** takes them out again and brings back anything they replaced. If you open those days again you get the same plan to change, and only the differences are sent. It never touches other events. If something goes wrong halfway, it's all put back (or you're told what may be left), and closing the window doesn't cut it short: it finishes first.
+- **More settings:** session length, breaks, packed early or spread out, notifications, and whether to replace what you planned before.
 
 Planned events carry a private `dayplanner` tag, the same one an earlier standalone planner script used, so events from either are recognized. Settings are saved in `%APPDATA%\gcal-rs\planner.json`.
 
@@ -128,7 +135,7 @@ It is on by default after sign-in. To turn it off, uncheck **Settings → Deskto
 ## How it stays small
 
 - **UI:** [egui](https://github.com/emilk/egui), an immediate-mode GUI. It repaints only when something changes, plus once every 30 s for the clock line.
-- **Rendering:** `src/raster.rs` is a small CPU triangle rasterizer that draws egui's meshes into a plain Win32 window via [softbuffer](https://github.com/rust-windowing/softbuffer), which uses GDI. No OpenGL, Direct3D or WebView is ever loaded into the process. A full repaint takes about 6 ms at 1240×820.
+- **Rendering:** `src/raster.rs` is a small CPU triangle rasterizer that draws egui's meshes into a plain Win32 window via [softbuffer](https://github.com/rust-windowing/softbuffer), which uses GDI. No OpenGL, Direct3D or WebView is ever loaded into the process. Only the part of the picture that changed is drawn and copied again, which usually takes 1 to 3 ms (a full repaint takes about 6 ms at 1240×820).
 - **Fonts:** Segoe UI and Segoe Fluent Icons are read from `C:\Windows\Fonts` instead of being bundled.
 - **Networking:** [ureq](https://github.com/algesten/ureq), a blocking client with rustls. Short-lived threads do the network work and the UI thread never waits on them.
 - **Auth:** standard OAuth for desktop apps. Your default browser opens, Google redirects to `127.0.0.1:<random port>`, and PKCE protects the exchange. The refresh token is stored in **Windows Credential Manager**.
@@ -201,7 +208,13 @@ Sign out from Settings (⚙). This revokes the token and clears the cache.
 | `src/auth.rs` | OAuth loopback + PKCE, Credential Manager |
 | `src/api.rs` | Google Calendar v3 REST (events, search, insert, patch, move, delete, restore, calendar list), Google Tasks, Drive upload |
 | `src/app.rs` | state, sync, recurring-event scopes, undo, top bar, sidebar, popup, dialogs |
-| `src/views.rs` | day/4-day/week grid, month, year, schedule, search results, mini month |
+| `src/views.rs` | day/week/custom grid, month, year, schedule, search results, mini month |
+| `src/planner.rs` | day planner: makes the plan |
+| `src/planui.rs`, `src/plangrid.rs` | day planner: its window, and the days in it |
+| `src/plansave.rs` | day planner: puts a plan into the calendar and takes it out again |
+| `src/hebcal.rs`, `src/clockui.rs` | Hebrew dates; world clock and secondary time zone |
+| `src/tz.rs` | Windows' time zone list and conversions |
+| `src/ics.rs`, `src/importui.rs` | .ics import, holiday calendars |
 | `src/model.rs` | event model, colors, date helpers |
 | `src/theme.rs` | palette, fonts, egui style |
 | `src/anim.rs` | short transitions for dialogs, popups, views and the sidebar |

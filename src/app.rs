@@ -2,6 +2,7 @@
 
 use crate::api::{Api, parse_time_value, time_json, time_json_tz};
 use crate::auth;
+use crate::backend::Closed;
 use crate::bidi;
 use crate::config::{self, ALL_VIEWS, Cache, ClientCreds, Settings, ThemePref, View};
 use crate::editor::{Editor, describe_reminder, master_lines, strip_nulls};
@@ -45,10 +46,12 @@ pub enum Msg {
     TaskDone(Result<String, String>),
     /// File picked and uploaded to Drive (None = dialog cancelled).
     Uploaded(Result<Option<Attachment>, String>),
-    /// Day planner: a schedule was generated (after reading busy times).
-    Planned(Result<crate::planner::Plan, String>),
-    /// Day planner: sessions were added (added, replaced).
-    PlanAdded { cal: String, from: NaiveDate, result: Result<(Vec<String>, Vec<Event>), String> },
+    /// Day planner: a plan went into the calendar (the events it added and those it replaced).
+    PlanAdded { cal: String, added: Vec<String>, removed: Vec<Event>, result: Result<(), crate::plansave::Failed> },
+    /// … and out of it again.
+    PlanUndone { cal: String, result: Result<(), crate::plansave::Failed> },
+    /// An .ics file was chosen and read (file name, its events).
+    IcsPicked(Result<(String, crate::ics::Parsed), String>),
     Panicked,
 }
 
@@ -118,9 +121,11 @@ pub enum Undo {
 }
 
 pub struct Toast {
-    msg: String,
-    at: Instant,
-    undo: Option<Undo>,
+    pub msg: String,
+    pub at: Instant,
+    pub undo: Option<Undo>,
+    /// It's about a plan on its way to Google: stays until that's done.
+    pub busy: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,6 +197,9 @@ pub enum Modal {
     Subscribe { id: String },
     Labels,
     Planner,
+    /// Events read from an .ics file, waiting for a calendar to go into.
+    Import { name: String, items: Vec<crate::ics::Item>, skipped: usize, cal: String },
+    Holidays,
 }
 
 #[derive(Clone)]
@@ -226,6 +234,8 @@ pub struct App {
     pub buckets: HashMap<(String, Ym), Vec<Event>>,
     pub loaded: HashSet<(String, Ym)>,
     pub pending: HashSet<(String, Ym)>,
+    /// Months that were read since the app started (`loaded` forgets them at every sync).
+    pub fetched: HashSet<(String, Ym)>,
     pub generation: u64,
     pub cursor: NaiveDate,
     pub today: NaiveDate,
@@ -253,6 +263,11 @@ pub struct App {
     pub scroll_to_now: bool,
     pub busy: usize,
     pub planner: Option<crate::planui::PlanUi>,
+    /// The calendar a plan is on its way to. What Google says about that one is out of date
+    /// until it's there.
+    pub plan_cal: Option<String>,
+    /// A change didn't reach Google.
+    pub unsaved: bool,
     /// The last background fetch failed for lack of a connection (shown once, not every sync).
     pub offline: bool,
     pub actions: Vec<Action>,
@@ -291,7 +306,7 @@ impl App {
 
         let (tx, rx) = mpsc::channel();
         let today = Local::now().date_naive();
-        let demo = std::env::args().any(|a| a == "--demo");
+        let demo = config::demo();
         let client = config::load_client();
 
         let mut app = Self {
@@ -307,6 +322,7 @@ impl App {
             buckets: HashMap::new(),
             loaded: HashSet::new(),
             pending: HashSet::new(),
+            fetched: HashSet::new(),
             generation: 0,
             cursor: today,
             today,
@@ -330,6 +346,8 @@ impl App {
             scroll_to_now: true,
             busy: 0,
             planner: None,
+            unsaved: false,
+            plan_cal: None,
             offline: false,
             actions: vec![],
             pal: theme::pal(false),
@@ -496,7 +514,10 @@ impl App {
         let c = self.cursor;
         match self.settings.view {
             View::Day => (c, c),
-            View::FourDays => (c, c + Duration::days(3)),
+            View::FourDays => {
+                let days = self.visible_days();
+                (days[0], days[days.len() - 1])
+            }
             View::Week => {
                 let s = week_start(c, self.settings.week_starts_monday);
                 (s, s + Duration::days(6))
@@ -513,10 +534,39 @@ impl App {
         }
     }
 
+    /// Minutes a new event lasts: the default length, a little shorter with "Speedy meetings"
+    /// (5 minutes for events up to half an hour, 10 for longer ones, as in Google Calendar).
+    pub fn new_event_len(&self) -> i64 {
+        let d = self.settings.default_duration as i64;
+        match (self.settings.speedy, d) {
+            (false, _) => d,
+            (true, ..=30) => d - 5,
+            (true, _) => d - 10,
+        }
+    }
+
+    /// Days in the custom view (`X`).
+    pub fn custom_len(&self) -> i64 {
+        self.settings.custom_days.clamp(2, 28) as i64
+    }
+
+    /// The custom view shows weeks laid out like the month view (2 to 4 weeks).
+    pub fn custom_weeks(&self) -> bool {
+        self.settings.view == View::FourDays && self.custom_len() >= 14
+    }
+
+    pub fn view_label(&self, v: View) -> String {
+        if v == View::FourDays { config::custom_label(self.custom_len() as u32) } else { v.label().to_string() }
+    }
+
     pub fn visible_days(&self) -> Vec<NaiveDate> {
         match self.settings.view {
             View::Day => vec![self.cursor],
-            View::FourDays => (0..4).map(|i| self.cursor + Duration::days(i)).collect(),
+            View::FourDays => {
+                // a few days from the selected one, or whole weeks
+                let s = if self.custom_weeks() { week_start(self.cursor, self.settings.week_starts_monday) } else { self.cursor };
+                (0..self.custom_len()).map(|i| s + Duration::days(i)).collect()
+            }
             _ => {
                 let s = week_start(self.cursor, self.settings.week_starts_monday);
                 (0..7)
@@ -565,7 +615,7 @@ impl App {
         self.refresh_tasks();
     }
 
-    /// Fetch any months the current view needs that we don't have yet.
+    /// Fetch any months the current view (and the planner) needs that we don't have yet.
     fn ensure_loaded(&mut self) {
         if self.api.is_none() || self.calendars.is_empty() {
             return;
@@ -577,10 +627,22 @@ impl App {
         let cals: Vec<String> = self
             .calendars
             .iter()
-            .filter(|c| self.cal_visible(c) && c.id != crate::tasks::TASKS_CAL)
+            .filter(|c| self.cal_visible(c))
             .map(|c| c.id.clone())
             .collect();
+        self.load_months(cals, need);
+        if let Some(p) = self.planner.as_ref().filter(|_| matches!(self.modal, Some(Modal::Planner))) {
+            let (cals, need) = self.plan_needs(p);
+            self.load_months(cals, need);
+        }
+    }
+
+    /// Fetches months (in order) of some calendars, except those that are here or on their way.
+    fn load_months(&mut self, cals: Vec<String>, need: Vec<Ym>) {
         for cal in cals {
+            if cal == crate::tasks::TASKS_CAL || self.plan_cal.as_ref() == Some(&cal) {
+                continue;
+            }
             let missing: Vec<Ym> = need
                 .iter()
                 .copied()
@@ -613,7 +675,8 @@ impl App {
     }
 
     fn handle(&mut self, msg: Msg) {
-        if !matches!(msg, Msg::SignedIn(_)) {
+        // (these don't come from `spawn`)
+        if !matches!(msg, Msg::SignedIn(_) | Msg::IcsPicked(_) | Msg::SoundPicked(_)) {
             self.busy = self.busy.saturating_sub(1);
         }
         let reached_google = matches!(&msg, Msg::Calendars(Ok(_)) | Msg::Tasks(Ok(_)) | Msg::Events { result: Ok(_), .. });
@@ -658,8 +721,12 @@ impl App {
                 }
                 for m in &months {
                     self.pending.remove(&(cal_id.clone(), *m));
-                    self.loaded.insert((cal_id.clone(), *m));
+                    self.fetched.insert((cal_id.clone(), *m));
                 }
+                if self.plan_cal.as_ref() == Some(&cal_id) {
+                    return; // (it's read again when the plan is in)
+                }
+                self.loaded.extend(months.iter().map(|m| (cal_id.clone(), *m)));
                 match result {
                     Ok(evs) => {
                         for m in months {
@@ -723,7 +790,7 @@ impl App {
                     }
                     self.refresh();
                 }
-                Err(e) => self.on_error(e),
+                Err(e) => self.save_failed(e),
             },
             Msg::Tasks(r) => match r {
                 Ok((lists, tasks)) => {
@@ -762,9 +829,10 @@ impl App {
                     self.on_error(e);
                 }
             }
-            Msg::Planned(r) => self.on_planned(r),
-            Msg::PlanAdded { cal, from, result } => self.on_plan_added(cal, from, result),
+            Msg::PlanAdded { cal, added, removed, result } => self.on_plan_added(cal, added, removed, result),
+            Msg::PlanUndone { cal, result } => self.on_plan_undone(cal, result),
             Msg::Panicked => self.notify("Something went wrong talking to Google.".into()),
+            Msg::IcsPicked(r) => self.on_ics_picked(r),
             Msg::SoundPicked(path) => {
                 self.settings.notify_sound_file = path;
                 self.settings.notify_sound_kind = crate::config::NotifySound::Custom;
@@ -776,6 +844,7 @@ impl App {
 
     /// A change the user made didn't reach Google: always say so, even if already offline.
     pub fn save_failed(&mut self, e: String) {
+        self.unsaved = true;
         if e.starts_with("Network error") {
             self.offline = true;
             self.notify("Couldn't save: no internet connection. Try again when you're back online.".into());
@@ -809,12 +878,17 @@ impl App {
 
     pub fn notify(&mut self, s: String) {
         self.drop_toast();
-        self.toast = Some(Toast { msg: s, at: Instant::now(), undo: None });
+        self.toast = Some(Toast { msg: s, at: Instant::now(), undo: None, busy: false });
+    }
+
+    pub fn notify_busy(&mut self, s: String) {
+        self.notify(s);
+        self.toast.iter_mut().for_each(|t| t.busy = true);
     }
 
     pub fn notify_undo(&mut self, s: &str, undo: Undo) {
         self.last_undo = None;
-        self.toast = Some(Toast { msg: s.into(), at: Instant::now(), undo: Some(undo) });
+        self.toast = Some(Toast { msg: s.into(), at: Instant::now(), undo: Some(undo), busy: false });
     }
 
     /// Takes the toast off the screen; Ctrl+Z can still undo what it offered to.
@@ -868,12 +942,14 @@ impl App {
         self.buckets.clear();
         self.loaded.clear();
         self.pending.clear();
+        self.fetched.clear();
         self.masters.clear();
         self.generation += 1;
         self.popup = None;
         self.editor = None;
         self.quick = None;
         self.modal = None;
+        self.planner = None;
         self.search = Search::default();
         self.auth = if self.client.is_some() { AuthState::SignedOut } else { AuthState::NoClient };
     }
@@ -1128,7 +1204,7 @@ impl App {
         let d = self.cursor;
         let m = if d == self.today { ((minute_of_day(&now) / 60 + 1) * 60).min(23 * 60) } else { 9 * 60 };
         let s = local_at(d, m as i64);
-        self.open_quick(s, s + Duration::minutes(self.settings.default_duration as i64), false, anchor);
+        self.open_quick(s, s + Duration::minutes(self.new_event_len()), false, anchor);
         if let Some(q) = &mut self.quick {
             q.reveal = true;
         }
@@ -1227,7 +1303,7 @@ impl App {
     pub fn step(&mut self, dir: i32) {
         self.cursor = match self.settings.view {
             View::Day => self.cursor + Duration::days(dir as i64),
-            View::FourDays => self.cursor + Duration::days(4 * dir as i64),
+            View::FourDays => self.cursor + Duration::days(self.custom_len() * dir as i64),
             View::Week => self.cursor + Duration::days(7 * dir as i64),
             View::Month => add_months(self.cursor, dir),
             View::Year => add_months(self.cursor, 12 * dir),
@@ -1484,12 +1560,12 @@ impl App {
                 ui.add_space(6.0);
                 let mut view = self.settings.view;
                 ComboBox::from_id_salt("view")
-                    .selected_text(RichText::new(view.label()).size(14.0))
+                    .selected_text(RichText::new(self.view_label(view)).size(14.0))
                     .width(118.0)
                     .height(280.0)
                     .show_ui(ui, |ui| {
                         for v in ALL_VIEWS {
-                            ui.selectable_value(&mut view, v, format!("{:<10}{}", v.label(), v.key()));
+                            ui.selectable_value(&mut view, v, format!("{:<10}{}", self.view_label(v), v.key()));
                         }
                     });
                 if view != self.settings.view || (self.search.results.is_some() && view != self.settings.view) {
@@ -1583,6 +1659,7 @@ impl App {
             self.close_search();
         }
         ui.add_space(14.0);
+        self.world_clock_ui(ui);
 
         egui::ScrollArea::vertical().id_salt("cals").auto_shrink([false, false]).show(ui, |ui| {
             let is_tasks = |c: &Calendar| c.id == crate::tasks::TASKS_CAL;
@@ -1592,16 +1669,24 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(title).font(bold(14.0)).color(pal.text));
-                    if !self.demo && !self.calendars.is_empty() {
+                    if !self.calendars.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if i == 1 {
                                 ui.menu_button(RichText::new(icon::ADD).size(12.0), |ui| {
-                                    if ui.button("Subscribe to calendar").clicked() {
+                                    if !self.demo && ui.button("Subscribe to calendar").clicked() {
                                         self.modal = Some(Modal::Subscribe { id: String::new() });
                                         ui.close();
                                     }
-                                    if ui.button("Create new calendar").clicked() {
+                                    if ui.button("Browse holiday calendars").clicked() {
+                                        self.modal = Some(Modal::Holidays);
+                                        ui.close();
+                                    }
+                                    if !self.demo && ui.button("Create new calendar").clicked() {
                                         self.modal = Some(Modal::NewCal { name: String::new() });
+                                        ui.close();
+                                    }
+                                    if ui.button("Import events from a file (.ics)").clicked() {
+                                        self.start_import();
                                         ui.close();
                                     }
                                 })
@@ -1816,12 +1901,13 @@ impl App {
                             View::Schedule => self.cursor,
                         };
                         let period = if searching { 0 } else { first.num_days_from_ce() as i64 };
-                        crate::anim::page(ui, view, period, |ui| {
+                        crate::anim::page(ui, "calendar", view, period, |ui| {
                             if searching {
                                 self.search_view(ui);
                                 return;
                             }
                             match self.settings.view {
+                                View::FourDays if self.custom_weeks() => self.month_view(ui),
                                 View::Day | View::Week | View::FourDays => {
                                     let days = self.visible_days();
                                     self.time_grid(ui, &days);
@@ -1849,19 +1935,23 @@ impl App {
 
     fn toast_ui(&mut self, ctx: &egui::Context) {
         let Some(t) = &self.toast else { return };
-        let age = t.at.elapsed();
-        let life = StdDuration::from_secs(if t.undo.is_some() { 8 } else { 6 });
-        if age > life {
-            self.drop_toast();
-            return;
+        if !(t.busy && self.plan_cal.is_some()) {
+            let age = t.at.elapsed();
+            let life = StdDuration::from_secs(if t.undo.is_some() { 8 } else { 6 });
+            if age > life {
+                self.drop_toast();
+                return;
+            }
+            ctx.request_repaint_after(life - age);
         }
-        ctx.request_repaint_after(life - age);
         let msg = t.msg.clone();
         let undo = t.undo.clone();
         let mut close = false;
         let mut do_undo = false;
+        // (the planner has its buttons down there)
+        let (place, off) = if matches!(self.modal, Some(Modal::Planner)) { (Align2::CENTER_TOP, vec2(0.0, 28.0)) } else { (Align2::LEFT_BOTTOM, vec2(24.0, -24.0)) };
         let shown = egui::Area::new(Id::unique("toast"))
-            .anchor(Align2::LEFT_BOTTOM, vec2(24.0, -24.0))
+            .anchor(place, off)
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
                 Frame::new()
@@ -2046,6 +2136,18 @@ impl App {
                             }
                             if ev.attendees.len() > 12 {
                                 ui.label(RichText::new(format!("+{} more", ev.attendees.len() - 12)).color(pal.dim));
+                            }
+                            // like Google's "Email guests": a new mail to everyone else, about this event
+                            if let Some((url, who)) = mail_to_guests(&ev) {
+                                if ui.link(RichText::new("✉  Email guests").size(12.5)).on_hover_text("Write to the guests in your mail app").clicked() {
+                                    if url.len() > 2000 {
+                                        // (longer links don't arrive)
+                                        ui.ctx().copy_text(who);
+                                        self.notify("Too many guests for one link. Their addresses are copied, so you can paste them.".into());
+                                    } else if open::that(url).is_err() {
+                                        self.notify("Couldn't open a mail app.".into());
+                                    }
+                                }
                             }
                         }
                     });
@@ -2251,10 +2353,16 @@ impl App {
         let Some(mut m) = self.modal.take() else { return };
         let pal = self.pal;
         let mut keep = true;
-        let frame = Frame::popup(&ctx.global_style()).fill(pal.bg).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(24));
+        let frame = Frame::popup(&ctx.global_style()).corner_radius(CornerRadius::same(18));
+        let frame = match m {
+            Modal::Planner => frame.fill(pal.side).inner_margin(Margin::ZERO), // (does its own layout)
+            _ => frame.fill(pal.bg).inner_margin(Margin::same(24)),
+        };
         let resp = egui::Modal::new(Id::unique("modal")).frame(frame).show(ctx, |ui| match &mut m {
             Modal::Settings => self.settings_ui(ui, &mut keep),
             Modal::Planner => self.planner_ui(ui, &mut keep),
+            Modal::Import { name, items, skipped, cal } => self.import_ui(ui, name, items, *skipped, cal, &mut keep),
+            Modal::Holidays => self.holidays_ui(ui, &mut keep),
             Modal::Labels => {
                 ui.set_width(380.0);
                 ui.label(RichText::new("Event labels").size(20.0));
@@ -2313,7 +2421,7 @@ impl App {
                     ("T", "Go to today"),
                     ("J / N / →", "Next period"),
                     ("K / P / ←", "Previous period"),
-                    ("D  W  M  Y  A  X", "Day, week, month, year, schedule, 4 days"),
+                    ("D  W  M  Y  A  X", "Day, week, month, year, schedule, custom view"),
                     ("G", "Go to date"),
                     ("C", "Create event"),
                     ("E", "Edit the open event"),
@@ -2328,7 +2436,8 @@ impl App {
                     ("Mouse back / forward", "Previous / next period"),
                     ("Scroll", "Next or previous month (month view)"),
                     ("Esc", "Close"),
-                    ("Ctrl+Enter", "Save in the editor"),
+                    ("Ctrl+Enter", "Save in the editor, or add the plan"),
+                    ("S / Ctrl+Z / Ctrl+Y", "Shuffle, undo, redo (Plan my days)"),
                 ];
                 egui::Grid::new("keys").spacing(vec2(24.0, 8.0)).show(ui, |ui| {
                     for (k, d) in rows {
@@ -2402,7 +2511,8 @@ impl App {
             }
         });
         crate::anim::pop(ctx, "modal", resp.response.layer_id, resp.response.rect, 10.0);
-        if resp.should_close() || ctx.input(|i| i.key_pressed(Key::Escape)) {
+        // (Esc or a click outside closes an open dropdown first)
+        if !resp.any_popup_open && (resp.should_close() || ctx.input(|i| i.key_pressed(Key::Escape))) {
             keep = false;
         }
         if !keep && matches!(m, Modal::Planner) {
@@ -2502,9 +2612,44 @@ impl App {
                         changed = true;
                     }
                 });
+                changed |= crate::theme::check(ui, &mut self.settings.speedy, "Speedy meetings")
+                    .on_hover_text("New events end early: 5 minutes for events up to 30 minutes, 10 minutes for longer ones")
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Custom view");
+                    let mut d = self.settings.custom_days;
+                    ComboBox::from_id_salt("custom_view").selected_text(config::custom_label(d)).show_ui(ui, |ui| {
+                        for n in config::CUSTOM_LENGTHS {
+                            ui.selectable_value(&mut d, n, config::custom_label(n));
+                        }
+                    });
+                    if d != self.settings.custom_days {
+                        self.settings.custom_days = d;
+                        changed = true;
+                    }
+                    ui.label(RichText::new("(the X view)").size(12.0).color(pal.dim));
+                });
                 ui.horizontal(|ui| {
                     ui.label("Hour height");
                     changed |= ui.add(egui::Slider::new(&mut self.settings.hour_height, 32.0..=120.0).show_value(false)).on_hover_text("Also: hold Ctrl and scroll in the day or week view").changed();
+                });
+
+                section(ui, "Time zones");
+                changed |= self.time_zone_settings(ui);
+
+                section(ui, "Alternate calendar");
+                ui.horizontal(|ui| {
+                    ui.label("Also show dates from");
+                    let mut a = self.settings.alt_calendar;
+                    ComboBox::from_id_salt("alt_cal").selected_text(a.label()).width(230.0).show_ui(ui, |ui| {
+                        for v in [config::AltCalendar::Off, config::AltCalendar::Hebrew, config::AltCalendar::HebrewLatin] {
+                            ui.selectable_value(&mut a, v, v.label());
+                        }
+                    });
+                    if a != self.settings.alt_calendar {
+                        self.settings.alt_calendar = a;
+                        changed = true;
+                    }
                 });
 
                 section(ui, "Theme");
@@ -2531,6 +2676,17 @@ impl App {
                 if !self.demo && ui.button("Sign out").clicked() {
                     sign_out = true;
                 }
+                section(ui, "Import");
+                ui.label(RichText::new("Add the events in an .ics file (from Outlook, Apple Calendar or another Google account) to one of your calendars.").size(12.0).color(pal.dim));
+                ui.horizontal(|ui| {
+                    if ui.button("Import events from a file").clicked() {
+                        self.start_import();
+                    }
+                    if ui.button("Browse holiday calendars").clicked() {
+                        self.modal = Some(Modal::Holidays);
+                        *keep = false;
+                    }
+                });
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("Data folder: {}", config::data_dir().display())).size(11.0).color(pal.dim));
             }
@@ -2649,6 +2805,21 @@ pub fn apply_theme(ctx: &egui::Context, t: ThemePref) {
     });
 }
 
+/// A link that starts a mail to an event's other guests, and their addresses. Whatever is in an
+/// invitation comes from someone else, so all of it is escaped (or it could add fields).
+pub fn mail_to_guests(ev: &Event) -> Option<(String, String)> {
+    let who: Vec<&str> = ev.attendees.iter().filter(|a| !a.is_self && a.email.contains('@') && !a.email.ends_with("calendar.google.com")).map(|a| a.email.as_str()).collect();
+    let to: Vec<String> = who.iter().map(|a| url_escape(a).replace("%40", "@")).collect();
+    (!who.is_empty()).then(|| (format!("mailto:{}?subject={}", to.join(","), url_escape(&ev.title_or_default())), who.join(", ")))
+}
+
+/// Percent-encodes text for a mailto: link.
+fn url_escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
 pub fn icon_button(ui: &mut egui::Ui, ic: &str, tip: &str) -> egui::Response {
     ui.add(
         Button::new(RichText::new(ic).size(15.0))
@@ -2725,7 +2896,9 @@ impl crate::backend::App for App {
         let guard = self.editor.as_ref().map_or(self.modal.as_ref().is_some_and(|m| !matches!(m, Modal::GoTo { .. })), |e| !e.is_blank()) || (self.editor.is_none() && self.quick_typed());
         if self.was_typing && guard {
             // egui already took the focus away; just keep the key from closing the dialog
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                crate::planui::cancel_typing(&ctx);
+            }
         }
 
         match self.auth {
@@ -2736,11 +2909,29 @@ impl crate::backend::App for App {
         self.was_typing = ctx.text_edit_focused();
     }
 
-    fn on_exit(&mut self, window: Option<config::WindowPlace>) {
+    fn on_close(&mut self, window: Option<config::WindowPlace>) {
         if window.is_some() {
             self.settings.window = window;
         }
         self.settings.save();
+        if let Some(p) = &self.planner {
+            p.cfg.save();
+        }
+        self.unsaved = false;
+    }
+
+    /// Changes that are still on their way to Google have to arrive before the app ends.
+    fn closed(&mut self, waited: StdDuration) -> Closed {
+        while let Ok(m) = self.rx.try_recv() {
+            self.handle(m);
+        }
+        if std::mem::take(&mut self.unsaved) {
+            return Closed::Show;
+        }
+        if self.busy > 0 && waited < StdDuration::from_secs(600) {
+            return Closed::Wait;
+        }
         self.save_cache();
+        Closed::Exit
     }
 }

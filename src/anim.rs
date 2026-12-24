@@ -49,11 +49,24 @@ pub fn pop(ctx: &Context, key: &str, layer: LayerId, rect: Rect, dy: f32) {
     pop_in(ctx, layer, rect, t, dy);
 }
 
-/// Draws the main calendar area, sliding it sideways when the shown period moves
-/// (`period`: a day number for its first day) and fading it when the view changes (`view`).
-pub fn page<R>(ui: &mut Ui, view: u32, period: i64, add: impl FnOnce(&mut Ui) -> R) -> R {
+/// Eased 0→1 progress since `value` (of the thing called `id`) last changed. 1 at first.
+pub fn since_change(ctx: &Context, id: Id, value: u32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let start = match ctx.data(|d| d.get_temp::<(u32, f64)>(id)) {
+        Some((v, start)) if v == value => start,
+        Some(_) => now,
+        None => now - 1.0,
+    };
+    ctx.data_mut(|d| d.insert_temp(id, (value, start)));
+    progress(ctx, start)
+}
+
+/// Draws pages of something, sliding them sideways when the shown period moves (`period`: a
+/// day number for its first day) and fading them when the view changes (`view`). `key` names
+/// what it is.
+pub fn page<R>(ui: &mut Ui, key: &str, view: u32, period: i64, add: impl FnOnce(&mut Ui) -> R) -> R {
     let ctx = ui.ctx().clone();
-    let key = Id::unique("page_transition");
+    let key = Id::unique(("page_transition", key));
     // (view, period, start time, direction)
     let prev = ctx.data(|d| d.get_temp::<(u32, i64, f64, f32)>(key));
     let now = ctx.input(|i| i.time);

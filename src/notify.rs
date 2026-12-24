@@ -670,27 +670,32 @@ pub fn run_agent() {
 /// open (and brings that one to the front).
 pub fn claim_main_instance() -> bool {
     unsafe {
-        let name = wide("gcal-rs-main-window");
-        // the handle is deliberately never closed: it lives as long as the process
-        let _ = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        if GetLastError() == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
-            // Another live copy holds the mutex (Windows frees it when a process dies). It may
-            // still be starting up and not have its window yet, so wait a little for it.
-            let class = wide("Window Class");
-            let title = wide("Calendar");
-            for _ in 0..50 {
-                let h = FindWindowW(class.as_ptr(), title.as_ptr());
-                if !h.is_null() {
-                    if IsIconic(h) != 0 {
-                        ShowWindow(h, SW_RESTORE); // only when minimized: it would un-maximize too
-                    }
-                    SetForegroundWindow(h);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+        let (name, class, title) = (wide("gcal-rs-main-window"), wide("Window Class"), wide("Calendar"));
+        for _ in 0..50 {
+            let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if GetLastError() != windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+                return true; // (never closed: it's there as long as the process)
             }
-            return false;
+            windows_sys::Win32::Foundation::CloseHandle(mutex);
+            // Another copy is running. It may still be starting up and not have its window yet, or
+            // just be ending, so this goes on until there is a window that stays.
+            let h = FindWindowW(class.as_ptr(), title.as_ptr());
+            if !h.is_null() {
+                if IsWindowVisible(h) == 0 {
+                    // It was closed, but is still saving something. (Not SW_SHOW: the first one of
+                    // a process counts as "the way it was started", which would un-maximize it.)
+                    ShowWindow(h, SW_SHOWNA);
+                }
+                if IsIconic(h) != 0 {
+                    ShowWindow(h, SW_RESTORE); // only when minimized: it would un-maximize too
+                }
+                SetForegroundWindow(h);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if !h.is_null() && IsWindow(h) != 0 {
+                return false;
+            }
         }
-        true
+        false
     }
 }

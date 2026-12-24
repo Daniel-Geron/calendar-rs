@@ -140,14 +140,12 @@ pub fn fill(app: &mut App) {
     // `GCAL_DEMO_SHOT=planner|popup` opens that part of the UI (for README screenshots).
     match std::env::var("GCAL_DEMO_SHOT").as_deref() {
         Ok("planner") => {
-            app.open_planner();
-            if let Some(p) = app.planner.as_mut() {
-                p.cfg.days = 3;
-                if let Some(g) = p.cfg.acts.iter_mut().find(|a| a.name == "Gaming") {
-                    g.options = "Racing, Puzzle, Strategy".into();
-                }
+            let mut cfg = crate::planner::PlanSettings { days: 4, seed: 3, hint_done: true, ..Default::default() };
+            if let Some(g) = cfg.acts.iter_mut().find(|a| a.name == "Gaming") {
+                g.options = "Racing, Puzzle, Strategy".into();
             }
-            app.generate_plan();
+            app.planner = Some(crate::planui::PlanUi::new(cfg, today + Duration::days(1)));
+            app.open_planner();
         }
         Ok("popup") => {
             if let Some(ev) = app.buckets.values().flatten().filter(|e| e.title.starts_with("1:1") && e.start_date() >= today).min_by_key(|e| e.start) {

@@ -166,6 +166,11 @@ pub fn draw_x(g: &Galley, left: f32, right: f32) -> f32 {
     if g.job.halign == Align::RIGHT { right } else { left }
 }
 
+/// X coordinate to pass to `Painter::galley` so the text starts at `left` (its left edge).
+pub fn left_x(g: &Galley, left: f32) -> f32 {
+    if g.job.halign == Align::RIGHT { left + g.size().x } else { left }
+}
+
 /// Visual runs of one line, left to right: (byte range in `line`, is right-to-left).
 fn line_runs(line: &str, rtl: bool) -> Vec<(std::ops::Range<usize>, bool)> {
     if !has_rtl(line) {

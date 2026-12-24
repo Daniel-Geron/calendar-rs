@@ -10,6 +10,8 @@ use chrono::{Datelike, Duration, Local, NaiveDate};
 use egui::{self, Align2, Color32, CursorIcon, FontId, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
 const GUTTER: f32 = 64.0;
+/// How far left of the usual hours the secondary time zone's hours are.
+const SECOND_COL: f32 = 52.0;
 
 /// First day shown in the month grid and the number of week rows.
 pub fn month_grid(c: NaiveDate, monday: bool) -> (NaiveDate, usize) {
@@ -24,7 +26,7 @@ fn round15(m: i64) -> i64 {
     (m + 7).div_euclid(15) * 15
 }
 
-fn floor_to(m: i64, step: i64) -> i64 {
+pub(crate) fn floor_to(m: i64, step: i64) -> i64 {
     m.div_euclid(step) * step
 }
 
@@ -33,7 +35,7 @@ fn weekday_short(d: NaiveDate) -> String {
 }
 
 /// Draws bidi-correct text inside `inner` (top-aligned). Returns its height.
-fn draw_text(p: &Painter, text: &str, f: FontId, color: Color32, inner: Rect, rows: usize) -> f32 {
+pub(crate) fn draw_text(p: &Painter, text: &str, f: FontId, color: Color32, inner: Rect, rows: usize) -> f32 {
     let g = bidi::galley(p, text, f, color, inner.width(), rows);
     let h = g.size().y;
     p.galley(pos2(bidi::draw_x(&g, inner.left(), inner.right()), inner.top()), g, color);
@@ -41,7 +43,7 @@ fn draw_text(p: &Painter, text: &str, f: FontId, color: Color32, inner: Rect, ro
 }
 
 /// Same, vertically centred in `r`.
-fn draw_text_centered(p: &Painter, text: &str, f: FontId, color: Color32, r: Rect) -> f32 {
+pub(crate) fn draw_text_centered(p: &Painter, text: &str, f: FontId, color: Color32, r: Rect) -> f32 {
     let g = bidi::galley(p, text, f, color, r.width(), 1);
     let w = g.size().x;
     let y = r.center().y - g.size().y / 2.0;
@@ -282,17 +284,17 @@ pub fn label_picker(
     out
 }
 
-struct Seg {
-    ev: usize,
-    day: usize,
-    s: i64,
-    e: i64,
-    col: usize,
-    ncols: usize,
+pub(crate) struct Seg {
+    pub(crate) ev: usize,
+    pub(crate) day: usize,
+    pub(crate) s: i64,
+    pub(crate) e: i64,
+    pub(crate) col: usize,
+    pub(crate) ncols: usize,
 }
 
 /// Greedy column layout for overlapping events within one day.
-fn layout_columns(segs: &mut [Seg], min_len: i64) {
+pub(crate) fn layout_columns(segs: &mut [Seg], min_len: i64) {
     segs.sort_by(|a, b| a.s.cmp(&b.s).then(b.e.cmp(&a.e)));
     let mut i = 0;
     while i < segs.len() {
@@ -531,6 +533,11 @@ impl App {
 
     // ------------------------------------------------------------------ day / week / 4 days
 
+    /// Width of the hours column, wider when it also shows the secondary time zone.
+    fn gutter(&self) -> f32 {
+        if self.settings.second_tz.as_deref().and_then(crate::tz::find).is_some() { GUTTER + SECOND_COL } else { GUTTER }
+    }
+
     pub fn time_grid(&mut self, ui: &mut egui::Ui, days: &[NaiveDate]) {
         if days.is_empty() {
             return;
@@ -542,15 +549,17 @@ impl App {
         let mut events = self.events_between(first, last);
         events.extend(self.draft_event().filter(|e| e.is_long()));
         let full = ui.available_rect_before_wrap();
-        let col_w = ((full.width() - GUTTER) / n as f32).max(10.0);
-        let col_x = |i: usize| full.left() + GUTTER + i as f32 * col_w;
+        let gutter = self.gutter();
+        let col_w = ((full.width() - gutter) / n as f32).max(10.0);
+        let col_x = |i: usize| full.left() + gutter + i as f32 * col_w;
 
-        // ---- header with day names and dates
-        let (hdr, _) = ui.allocate_exact_size(vec2(full.width(), 78.0), Sense::hover());
+        // ---- header with day names and dates (and the alternate calendar's dates under them)
+        let alt = self.settings.alt_calendar != crate::config::AltCalendar::Off;
+        let (hdr, _) = ui.allocate_exact_size(vec2(full.width(), if alt { 94.0 } else { 78.0 }), Sense::hover());
         let p = ui.painter().clone();
         if self.settings.week_numbers {
             p.text(
-                pos2(hdr.left() + GUTTER / 2.0, hdr.top() + 46.0),
+                pos2(hdr.left() + gutter / 2.0, hdr.top() + 46.0),
                 Align2::CENTER_CENTER,
                 format!("W{}", first.iso_week().week()),
                 font(11.0),
@@ -570,8 +579,20 @@ impl App {
             }
             let tc = if today { pal.on_accent } else if *d < self.today { pal.dim } else { pal.text };
             p.text(c, Align2::CENTER_CENTER, d.day().to_string(), font(25.0), tc);
-            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            if let Some(t) = self.alt_date(*d, false) {
+                let g = bidi::galley(&p, &t, font(11.0), pal.dim, col_w.max(40.0), 1);
+                p.galley(pos2(bidi::left_x(&g, cx - g.size().x / 2.0), hdr.top() + 74.0), g, pal.dim);
+            }
+            let r = match self.alt_date(*d, true) {
+                Some(t) => r.on_hover_text(format!("{}\n{t}", d.format("%A, %B %-d, %Y"))),
+                None => r,
+            };
+            let r = r.on_hover_cursor(CursorIcon::PointingHand);
+            if r.clicked() {
                 self.actions.push(Action::GoDay(*d));
+            }
+            if *d >= self.today {
+                r.context_menu(|ui| self.plan_item(ui, *d));
             }
         }
 
@@ -596,7 +617,13 @@ impl App {
         let strip_h = rows.len().max(1) as f32 * row_h + 8.0;
         let (strip, strip_resp) = ui.allocate_exact_size(vec2(full.width(), strip_h), Sense::click());
         let tz = Local::now().format("GMT%:z").to_string().replace(":00", "");
-        p.text(pos2(strip.left() + GUTTER - 10.0, strip.top() + 12.0), Align2::RIGHT_CENTER, tz, font(10.0), pal.dim);
+        p.text(pos2(strip.left() + gutter - 10.0, strip.top() + 12.0), Align2::RIGHT_CENTER, tz, font(10.0), pal.dim);
+        if let Some((z, diff)) = self.second_zone(first) {
+            let here = local_at(first, 12 * 60).offset().local_minus_utc() as i64 / 60;
+            let resp = ui.interact(Rect::from_min_size(pos2(strip.left(), strip.top() + 2.0), vec2(gutter / 2.0, 20.0)), Id::unique("tz2_label"), Sense::hover());
+            p.text(pos2(strip.left() + gutter - SECOND_COL, strip.top() + 12.0), Align2::RIGHT_CENTER, crate::tz::gmt_label(here + diff), font(10.0), pal.dim);
+            resp.on_hover_text(&z.display);
+        }
         for i in 0..n {
             p.vline(col_x(i), strip.top()..=strip.bottom(), Stroke::new(1.0, pal.line));
         }
@@ -704,7 +731,9 @@ impl App {
         let (rect, bg) = ui.allocate_exact_size(vec2(ui.available_width(), total_h + 8.0), Sense::click_and_drag());
         let top = rect.top() + 4.0;
         let left = rect.left();
-        let col_x = |i: usize| left + GUTTER + i as f32 * col_w;
+        let gutter = self.gutter();
+        let col_x = |i: usize| left + gutter + i as f32 * col_w;
+        let second = self.second_zone(days[0]).map(|(_, diff)| diff);
         let p = ui.painter().clone();
 
         let today_col = days.iter().position(|d| *d == self.today);
@@ -714,7 +743,11 @@ impl App {
             p.hline(col_x(0) - 8.0..=rect.right(), y, Stroke::new(1.0, pal.line));
             // the current time's label (drawn below) takes the place of an hour it would overlap
             if h > 0 && h < 24 && !(today_col.is_some() && (y - now_y).abs() < 11.0) {
-                p.text(pos2(left + GUTTER - 14.0, y), Align2::RIGHT_CENTER, fmt_minutes(h * 60, h24).to_uppercase(), font(10.5), pal.dim);
+                p.text(pos2(left + gutter - 14.0, y), Align2::RIGHT_CENTER, fmt_minutes(h * 60, h24).to_uppercase(), font(10.5), pal.dim);
+                if let Some(diff) = second {
+                    let m = (h as i64 * 60 + diff).rem_euclid(1440) as u32;
+                    p.text(pos2(left + gutter - SECOND_COL - 4.0, y), Align2::RIGHT_CENTER, fmt_minutes(m, h24).to_uppercase(), font(10.5), pal.dim);
+                }
             }
         }
         for i in 0..n {
@@ -726,7 +759,7 @@ impl App {
             let m = (((pos.y - top) / hh) * 60.0).clamp(0.0, 1440.0) as i64;
             (i, m)
         };
-        let dur = self.settings.default_duration as i64;
+        let dur = self.new_event_len();
         let slot_rect = |i: usize, s: i64, e: i64| {
             Rect::from_min_max(pos2(col_x(i) + 1.0, top + s as f32 / 60.0 * hh + 1.0), pos2(col_x(i) + col_w - 10.0, top + e.min(1440) as f32 / 60.0 * hh - 1.0))
         };
@@ -980,6 +1013,9 @@ impl App {
                 self.actions.push(new);
                 ui.close();
             }
+            if day >= self.today {
+                self.plan_item(ui, day);
+            }
         });
         if !menu_open {
             self.menu_slot = None;
@@ -996,7 +1032,7 @@ impl App {
             p.hline(col_x(i)..=col_x(i) + col_w, y, Stroke::new(2.0, pal.now));
             p.circle_filled(pos2(col_x(i), y), 6.0, pal.now);
             let g = p.layout_no_wrap(fmt_time(&Local::now(), h24).to_uppercase(), bold(10.5), Color32::WHITE);
-            let pill = Rect::from_min_size(pos2(left + GUTTER - 12.0 - g.size().x - 10.0, y - 9.0), vec2(g.size().x + 10.0, 18.0));
+            let pill = Rect::from_min_size(pos2(left + gutter - 12.0 - g.size().x - 10.0, y - 9.0), vec2(g.size().x + 10.0, 18.0));
             p.rect_filled(pill, 9, pal.now);
             p.galley(pos2(pill.left() + 5.0, y - g.size().y / 2.0), g, Color32::WHITE);
         }
@@ -1043,8 +1079,14 @@ impl App {
     pub fn month_view(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
         let h24 = self.settings.use_24h;
-        let (gs, weeks) = month_grid(self.cursor, self.settings.week_starts_monday);
-        let cur_month = self.cursor.month();
+        // the month, or the custom view's weeks (no month to fade the other days of)
+        let (gs, weeks, cur_month) = if self.custom_weeks() {
+            let days = self.visible_days();
+            (days[0], days.len() / 7, None)
+        } else {
+            let (gs, weeks) = month_grid(self.cursor, self.settings.week_starts_monday);
+            (gs, weeks, Some(self.cursor.month()))
+        };
         let mut events = self.events_between(gs, gs + Duration::days(weeks as i64 * 7 - 1));
         events.extend(self.draft_event());
         let full = ui.available_rect_before_wrap();
@@ -1168,8 +1210,19 @@ impl App {
                 } else if resp.hovered() {
                     p.rect_filled(lr, 13, pal.hover);
                 }
-                let tc = if today { pal.on_accent } else if d.month() != cur_month { pal.dim } else { pal.text };
+                let tc = if today { pal.on_accent } else if cur_month.is_some_and(|m| d.month() != m) { pal.dim } else { pal.text };
                 p.text(c, Align2::CENTER_CENTER, label, if today { bold(12.0) } else { font(12.0) }, tc);
+                if let Some(full) = self.alt_date(d, false) {
+                    // the alternate date in the corner, or just its day when the cell is narrow
+                    let room = r.right() - 6.0 - (lr.right() + 4.0);
+                    let mut g = bidi::galley(&p, &full, font(10.5), pal.dim, 300.0, 1);
+                    if g.size().x > room {
+                        g = bidi::galley(&p, &self.alt_day(d).unwrap_or_default(), font(10.5), pal.dim, 300.0, 1);
+                    }
+                    if g.size().x <= room {
+                        p.galley(pos2(bidi::left_x(&g, r.right() - 6.0 - g.size().x), c.y - g.size().y / 2.0), g, pal.dim);
+                    }
+                }
                 if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.actions.push(Action::GoDay(d));
                     consumed_click = true;
