@@ -1,6 +1,6 @@
 [package]
 name = "calendar-rs"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 description = "A lightweight native Windows client for Google Calendar and Google Tasks. No Electron, no browser engine."
 license = "MIT"

@@ -194,11 +194,14 @@ pub enum Modal {
     Planner,
 }
 
+#[derive(Clone)]
 pub enum Action {
     Popup(EvKey, Rect),
     /// A click or drag (`drag`) on empty space, drawn at `anchor`.
     New { start: DateTime<Local>, end: DateTime<Local>, all_day: bool, anchor: Rect, drag: bool },
     GoDay(NaiveDate),
+    /// The month view of the month `NaiveDate` is in (clicking a month name in the year view).
+    GoMonth(NaiveDate),
     Reschedule { key: EvKey, start: DateTime<Local>, end: DateTime<Local> },
     MoveDays { key: EvKey, days: i64 },
     Recolor(EvKey, Option<String>),
@@ -239,6 +242,13 @@ pub struct App {
     settings_tab: SettingsTab,
     /// How far the hour grid is scrolled (to keep the time under the mouse when zooming).
     pub grid_offset: f32,
+    /// The next quick card opens as a task (chosen from the right-click menu on the grid).
+    pub new_as_task: bool,
+    /// Where the grid was right-clicked: day and minute of the slot under the menu.
+    pub menu_slot: Option<(NaiveDate, i64)>,
+    /// Scrolling over the month view changes the month: wheel distance so far, last change.
+    pub wheel_acc: f32,
+    pub wheel_at: Option<Instant>,
     pub last_sync: Instant,
     pub scroll_to_now: bool,
     pub busy: usize,
@@ -312,6 +322,10 @@ impl App {
             last_undo: None,
             settings_tab: SettingsTab::General,
             grid_offset: 0.0,
+            new_as_task: false,
+            menu_slot: None,
+            wheel_acc: 0.0,
+            wheel_at: None,
             last_sync: Instant::now(),
             scroll_to_now: true,
             busy: 0,
@@ -1210,7 +1224,7 @@ impl App {
 
     // ------------------------------------------------------------------ navigation
 
-    fn step(&mut self, dir: i32) {
+    pub fn step(&mut self, dir: i32) {
         self.cursor = match self.settings.view {
             View::Day => self.cursor + Duration::days(dir as i64),
             View::FourDays => self.cursor + Duration::days(4 * dir as i64),
@@ -1275,6 +1289,12 @@ impl App {
             self.popup = None;
             self.undo_last();
             return;
+        }
+        // the mouse's back and forward buttons go to the previous / next week, month...
+        let (back, fwd) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
+        if back || fwd {
+            self.popup = None;
+            self.step(if fwd { 1 } else { -1 });
         }
         let pressed: Vec<Key> = ctx.input(|i| {
             if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command {
@@ -1370,6 +1390,15 @@ impl App {
                     } else if self.editor.is_none() && (self.quick.is_none() || drag) {
                         self.open_quick(start, end, all_day, anchor);
                     }
+                    if std::mem::take(&mut self.new_as_task) {
+                        if let Some(q) = &mut self.quick {
+                            q.ed.task = true;
+                        }
+                    }
+                }
+                Action::GoMonth(d) => {
+                    self.go_to(d);
+                    self.set_view(View::Month);
                 }
                 Action::GoDay(d) => {
                     self.go_to(d);
@@ -1545,7 +1574,10 @@ impl App {
             View::Week | View::Day | View::FourDays => Some((a, b)),
             _ => None,
         };
-        if let Some(d) = views::mini_month(ui, "side", &mut self.mini, self.cursor, self.today, self.settings.week_starts_monday, pal, range, true, None) {
+        // a dot under the days that have events
+        let gs = week_start(self.mini, self.settings.week_starts_monday);
+        let busy = self.day_counts(gs, gs + Duration::days(41));
+        if let Some(d) = views::mini_month(ui, "side", &mut self.mini, self.cursor, self.today, self.settings.week_starts_monday, pal, range, true, Some(&busy)) {
             self.cursor = d;
             self.popup = None;
             self.close_search();
@@ -2185,10 +2217,10 @@ impl App {
                 ui.label(RichText::new(title).size(20.0));
                 ui.add_space(10.0);
                 if d.allow_this {
-                    ui.radio_value(&mut d.choice, Scope::This, if task { "Only this task" } else { "Only this event" });
+                    crate::theme::radio_value(ui, &mut d.choice, Scope::This, if task { "Only this task" } else { "Only this event" });
                 }
-                ui.radio_value(&mut d.choice, Scope::Following, if task { "This task and future ones" } else { "This event and future events" });
-                ui.radio_value(&mut d.choice, Scope::All, if task { "All of them" } else { "All events" });
+                crate::theme::radio_value(ui, &mut d.choice, Scope::Following, if task { "This task and future ones" } else { "This event and future events" });
+                crate::theme::radio_value(ui, &mut d.choice, Scope::All, if task { "All of them" } else { "All events" });
                 ui.add_space(14.0);
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
                     let b = Button::new(RichText::new(if deleting { "Delete" } else { "OK" }).color(if deleting { Color32::WHITE } else { pal.on_accent })).fill(if deleting { pal.danger } else { pal.accent }).corner_radius(CornerRadius::same(18)).min_size(vec2(72.0, 34.0));
@@ -2293,6 +2325,8 @@ impl App {
                     ("?", "This list"),
                     ("Ctrl+Z", "Undo the last change"),
                     ("Ctrl+scroll", "Zoom the hours (day and week)"),
+                    ("Mouse back / forward", "Previous / next period"),
+                    ("Scroll", "Next or previous month (month view)"),
                     ("Esc", "Close"),
                     ("Ctrl+Enter", "Save in the editor"),
                 ];
@@ -2304,7 +2338,7 @@ impl App {
                     }
                 });
                 ui.add_space(8.0);
-                ui.label(RichText::new("Mouse: drag on the grid to create, drag events to move them, drag their top or bottom edge to stretch them, right-click events and calendars for more.").size(12.0).color(pal.dim));
+                ui.label(RichText::new("Mouse: drag on the grid to create, drag events to move them, drag their top or bottom edge to stretch them, right-click an empty time to add an event or task there, right-click events and calendars for more.").size(12.0).color(pal.dim));
                 ui.add_space(8.0);
                 if ui.button("Close").clicked() {
                     keep = false;
@@ -2422,7 +2456,7 @@ impl App {
             if tab == SettingsTab::Notifications {
                 ui.add_space(10.0);
                 let mut on = self.settings.notifications;
-                if ui.checkbox(&mut on, "Desktop notifications for event reminders").changed() {
+                if crate::theme::check(ui, &mut on, "Desktop notifications for event reminders").changed() {
                     self.settings.notifications = on;
                     self.settings.save();
                     if !self.demo {
@@ -2450,11 +2484,11 @@ impl App {
 
             if tab == SettingsTab::General {
                 section(ui, "View options");
-                changed |= ui.checkbox(&mut self.settings.show_weekends, "Show weekends").changed();
-                changed |= ui.checkbox(&mut self.settings.show_declined, "Show declined events").changed();
-                changed |= ui.checkbox(&mut self.settings.week_numbers, "Show week numbers").changed();
-                changed |= ui.checkbox(&mut self.settings.week_starts_monday, "Start week on Monday").changed();
-                changed |= ui.checkbox(&mut self.settings.use_24h, "24-hour time").changed();
+                changed |= crate::theme::check(ui, &mut self.settings.show_weekends, "Show weekends").changed();
+                changed |= crate::theme::check(ui, &mut self.settings.show_declined, "Show declined events").changed();
+                changed |= crate::theme::check(ui, &mut self.settings.week_numbers, "Show week numbers").changed();
+                changed |= crate::theme::check(ui, &mut self.settings.week_starts_monday, "Start week on Monday").changed();
+                changed |= crate::theme::check(ui, &mut self.settings.use_24h, "24-hour time").changed();
                 ui.horizontal(|ui| {
                     ui.label("Default event duration");
                     let mut d = self.settings.default_duration;
@@ -2476,9 +2510,9 @@ impl App {
                 section(ui, "Theme");
                 let before = self.settings.theme;
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.settings.theme, ThemePref::System, "Device default");
-                    ui.radio_value(&mut self.settings.theme, ThemePref::Light, "Light");
-                    ui.radio_value(&mut self.settings.theme, ThemePref::Dark, "Dark");
+                    crate::theme::radio_value(ui, &mut self.settings.theme, ThemePref::System, "Device default");
+                    crate::theme::radio_value(ui, &mut self.settings.theme, ThemePref::Light, "Light");
+                    crate::theme::radio_value(ui, &mut self.settings.theme, ThemePref::Dark, "Dark");
                 });
                 if before != self.settings.theme {
                     apply_theme(ui.ctx(), self.settings.theme);

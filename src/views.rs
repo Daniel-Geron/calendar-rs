@@ -166,7 +166,7 @@ pub fn mini_month(
             p.circle_filled(center, rad, pal.accent_soft);
         } else if resp.hovered() {
             p.circle_filled(center, rad, pal.hover);
-        } else if let Some(n) = busy.and_then(|b| b.get(&d)) {
+        } else if let Some(n) = busy.and_then(|b| b.get(&d)).filter(|_| !arrows) {
             // the more events, the stronger the color
             let t = match n {
                 0..=2 => 0.13,
@@ -182,6 +182,11 @@ pub fn mini_month(
         };
         let f = if d == today { bold(11.5) } else { font(11.5) };
         p.text(center, Align2::CENTER_CENTER, d.day().to_string(), f, txt);
+        if arrows && busy.is_some_and(|b| b.contains_key(&d)) {
+            // the small calendar marks busy days with a dot, so its week highlight stays readable
+            let c = if d == today { pal.on_accent } else if in_month { pal.accent } else { theme::mix(pal.bg, pal.accent, 0.5) };
+            p.circle_filled(pos2(center.x, center.y + rad * 0.68), 1.6, c);
+        }
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             clicked = Some(d);
         }
@@ -702,10 +707,13 @@ impl App {
         let col_x = |i: usize| left + GUTTER + i as f32 * col_w;
         let p = ui.painter().clone();
 
+        let today_col = days.iter().position(|d| *d == self.today);
+        let now_y = top + minute_of_day(&Local::now()) as f32 / 60.0 * hh;
         for h in 0..=24 {
             let y = top + h as f32 * hh;
             p.hline(col_x(0) - 8.0..=rect.right(), y, Stroke::new(1.0, pal.line));
-            if h > 0 && h < 24 {
+            // the current time's label (drawn below) takes the place of an hour it would overlap
+            if h > 0 && h < 24 && !(today_col.is_some() && (y - now_y).abs() < 11.0) {
                 p.text(pos2(left + GUTTER - 14.0, y), Align2::RIGHT_CENTER, fmt_minutes(h * 60, h24).to_uppercase(), font(10.5), pal.dim);
             }
         }
@@ -718,6 +726,23 @@ impl App {
             let m = (((pos.y - top) / hh) * 60.0).clamp(0.0, 1440.0) as i64;
             (i, m)
         };
+        let dur = self.settings.default_duration as i64;
+        let slot_rect = |i: usize, s: i64, e: i64| {
+            Rect::from_min_max(pos2(col_x(i) + 1.0, top + s as f32 / 60.0 * hh + 1.0), pos2(col_x(i) + col_w - 10.0, top + e.min(1440) as f32 / 60.0 * hh - 1.0))
+        };
+
+        // ---- where a click would make an event: a faint outline with its time
+        let idle = self.drag.is_none() && self.create_drag.is_none() && self.popup.is_none() && self.quick.is_none() && self.menu_slot.is_none();
+        if let Some(pos) = bg.hover_pos().filter(|_| idle && col_w > 40.0) {
+            let (i, m) = pos_to(pos);
+            let s = floor_to(m, 30);
+            let r = slot_rect(i, s, s + dur);
+            p.rect(r, 5, theme::mix(pal.bg, pal.accent, 0.06), Stroke::new(1.0, theme::mix(pal.bg, pal.accent, 0.35)), StrokeKind::Inside);
+            if r.height() >= 16.0 {
+                let t = format!("+  {}", fmt_minutes(s as u32, h24));
+                p.with_clip_rect(r).text(pos2(r.left() + 6.0, r.top() + 3.0), Align2::LEFT_TOP, t, font(11.0), theme::mix(pal.bg, pal.accent, 0.8));
+            }
+        }
 
         // ---- timed events
         let min_len = (15.0f32 * 60.0 / hh).ceil() as i64 + 5;
@@ -892,7 +917,6 @@ impl App {
         }
 
         // ---- create by click or drag on empty space
-        let dur = self.settings.default_duration as i64;
         if bg.drag_started() && self.drag.is_none() {
             if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
                 let (i, m) = pos_to(o);
@@ -932,15 +956,89 @@ impl App {
             }
         }
 
-        // ---- current time line
-        if let Some(i) = days.iter().position(|d| *d == self.today) {
-            let y = top + minute_of_day(&Local::now()) as f32 / 60.0 * hh;
+        // ---- right-click on empty space: make an event or a task there
+        if bg.secondary_clicked() {
+            if let Some(pos) = bg.interact_pointer_pos() {
+                let (i, m) = pos_to(pos);
+                self.menu_slot = Some((days[i], floor_to(m, 30)));
+            }
+        }
+        let mut menu_open = false;
+        bg.context_menu(|ui| {
+            menu_open = true;
+            let Some((day, s)) = self.menu_slot else { return };
+            ui.set_min_width(220.0);
+            let at = fmt_minutes(s as u32, h24);
+            let anchor = days.iter().position(|d| *d == day).map_or(Rect::NOTHING, |i| slot_rect(i, s, s + dur));
+            let new = Action::New { start: local_at(day, s), end: local_at(day, s + dur), all_day: false, anchor, drag: true };
+            if ui.button(format!("{}   New event at {at}", icon::CALENDAR)).clicked() {
+                self.actions.push(new.clone());
+                ui.close();
+            }
+            if ui.button(format!("{}   New task at {at}", icon::TASK)).clicked() {
+                self.new_as_task = true;
+                self.actions.push(new);
+                ui.close();
+            }
+        });
+        if !menu_open {
+            self.menu_slot = None;
+        } else if let Some((day, s)) = self.menu_slot {
+            // keep showing which slot the menu is for
+            if let Some(i) = days.iter().position(|d| *d == day) {
+                p.rect_stroke(slot_rect(i, s, s + dur), 5, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+            }
+        }
+
+        // ---- current time line, and the time in the hours column
+        if let Some(i) = today_col {
+            let y = now_y;
             p.hline(col_x(i)..=col_x(i) + col_w, y, Stroke::new(2.0, pal.now));
             p.circle_filled(pos2(col_x(i), y), 6.0, pal.now);
+            let g = p.layout_no_wrap(fmt_time(&Local::now(), h24).to_uppercase(), bold(10.5), Color32::WHITE);
+            let pill = Rect::from_min_size(pos2(left + GUTTER - 12.0 - g.size().x - 10.0, y - 9.0), vec2(g.size().x + 10.0, 18.0));
+            p.rect_filled(pill, 9, pal.now);
+            p.galley(pos2(pill.left() + 5.0, y - g.size().y / 2.0), g, Color32::WHITE);
         }
     }
 
     // ------------------------------------------------------------------ month
+
+    /// The mouse wheel over the month view goes to the next / previous month, at most one
+    /// step per quarter second, so a touchpad swipe doesn't race through the year.
+    fn month_wheel(&mut self, ui: &egui::Ui, area: Rect) {
+        if !ui.rect_contains_pointer(area) || self.popup.is_some() || self.quick.is_some() || self.modal.is_some() {
+            self.wheel_acc = 0.0;
+            return;
+        }
+        let notches: f32 = ui.input(|i| {
+            i.events
+                .iter()
+                .map(|e| match e {
+                    egui::Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.ctrl && !modifiers.shift => match unit {
+                        egui::MouseWheelUnit::Point => delta.y / 50.0,
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Page => delta.y * 3.0,
+                    },
+                    _ => 0.0,
+                })
+                .sum()
+        });
+        if notches == 0.0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.wheel_at.is_some_and(|t| now.duration_since(t).as_millis() < 250) {
+            self.wheel_acc = 0.0; // the rest of the same flick
+            return;
+        }
+        self.wheel_acc += notches;
+        if self.wheel_acc.abs() >= 0.9 {
+            self.step(if self.wheel_acc > 0.0 { -1 } else { 1 });
+            self.wheel_acc = 0.0;
+            self.wheel_at = Some(now);
+        }
+    }
 
     pub fn month_view(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
@@ -950,6 +1048,7 @@ impl App {
         let mut events = self.events_between(gs, gs + Duration::days(weeks as i64 * 7 - 1));
         events.extend(self.draft_event());
         let full = ui.available_rect_before_wrap();
+        self.month_wheel(ui, full);
         let bg = ui.allocate_rect(full, Sense::click());
         let p = ui.painter().clone();
         let hdr_h = 26.0;
@@ -1210,6 +1309,18 @@ impl App {
                     .inner;
                 if let Some(d) = clicked {
                     self.actions.push(Action::GoDay(d));
+                }
+                // the month's name opens it in the month view
+                let name = NaiveDate::from_ymd_opt(year, m + 1, 1).unwrap();
+                let galley = ui.painter().layout_no_wrap(name.format("%B").to_string(), bold(14.0), pal.text);
+                let title = Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() - 2.0), vec2(galley.size().x + 10.0, 24.0));
+                let resp = ui.interact(title, Id::unique(("year_month", m)), Sense::click());
+                if resp.hovered() {
+                    let y = title.center().y + galley.size().y / 2.0;
+                    ui.painter().hline(title.left() + 6.0..=title.left() + 6.0 + galley.size().x, y, Stroke::new(1.0, pal.text));
+                }
+                if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Open in month view").clicked() {
+                    self.actions.push(Action::GoMonth(name));
                 }
             }
         });

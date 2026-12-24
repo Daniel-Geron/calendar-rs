@@ -219,3 +219,67 @@ pub fn setup_style(ctx: &egui::Context) {
         });
     }
 }
+
+/// A Windows 11 style checkbox: a clear outline when off, filled with the accent color when on.
+pub fn check(ui: &mut egui::Ui, on: &mut bool, text: impl Into<String>) -> egui::Response {
+    let mut resp = choice(ui, *on, text.into(), false);
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp
+}
+
+/// A Windows 11 style option button (one of several).
+pub fn radio(ui: &mut egui::Ui, selected: bool, text: impl Into<String>) -> egui::Response {
+    choice(ui, selected, text.into(), true)
+}
+
+/// Option button that sets `current` to `value` when clicked.
+pub fn radio_value<T: PartialEq>(ui: &mut egui::Ui, current: &mut T, value: T, text: impl Into<String>) -> egui::Response {
+    let mut resp = radio(ui, *current == value, text);
+    if resp.clicked() && *current != value {
+        *current = value;
+        resp.mark_changed();
+    }
+    resp
+}
+
+fn choice(ui: &mut egui::Ui, on: bool, text: String, round: bool) -> egui::Response {
+    use egui::{Rect, Sense, Shape, StrokeKind, TextStyle, pos2, vec2};
+    let (bx, gap) = (18.0, 8.0);
+    let v = ui.visuals().clone();
+    let font = TextStyle::Button.resolve(ui.style());
+    let galley = ui.painter().layout(text, font, v.text_color(), (ui.available_width() - bx - gap).max(40.0));
+    let h = galley.size().y.max(ui.spacing().interact_size.y);
+    let (r, resp) = ui.allocate_exact_size(vec2(bx + gap + galley.size().x, h), Sense::click());
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let p = ui.painter();
+    let accent = v.selection.stroke.color;
+    // the mark on the accent color: dark on the light blue of the dark theme, white otherwise
+    let mark = if v.dark_mode { hex(0x062e6f) } else { Color32::WHITE };
+    let b = Rect::from_center_size(pos2(r.left() + bx / 2.0, r.center().y), vec2(bx, bx));
+    let enabled = ui.is_enabled();
+    let fade = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
+    let border = if resp.hovered() { v.text_color() } else { v.weak_text_color() };
+    let hover_fill = if resp.hovered() { v.widgets.hovered.bg_fill } else { Color32::TRANSPARENT };
+    if round {
+        if on {
+            p.circle_filled(b.center(), bx / 2.0, fade(accent));
+            p.circle_filled(b.center(), if resp.hovered() { 5.0 } else { 4.0 }, mark);
+        } else {
+            p.circle(b.center(), bx / 2.0 - 0.5, hover_fill, Stroke::new(1.0, fade(border)));
+        }
+    } else if on {
+        p.rect_filled(b, 4, fade(accent));
+        let s = Stroke::new(1.8, mark);
+        let pts = vec![pos2(b.left() + 4.5, b.center().y + 0.5), pos2(b.left() + 7.6, b.bottom() - 4.8), pos2(b.right() - 4.2, b.top() + 5.0)];
+        p.add(Shape::line(pts, s));
+    } else {
+        p.rect(b, 4, hover_fill, Stroke::new(1.0, fade(border)), StrokeKind::Inside);
+    }
+    p.galley(pos2(b.right() + gap, r.center().y - galley.size().y / 2.0), galley, fade(v.text_color()));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}

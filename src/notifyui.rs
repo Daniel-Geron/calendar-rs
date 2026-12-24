@@ -44,7 +44,7 @@ impl App {
         heading(ui, "Style");
         ui.horizontal(|ui| {
             for (v, label) in [(NotifyStyle::Windows, "Windows notification"), (NotifyStyle::Popup, "Calendar popup")] {
-                changed |= ui.radio_value(&mut self.settings.notify_style, v, label).changed();
+                changed |= crate::theme::radio_value(ui, &mut self.settings.notify_style, v, label).changed();
             }
         });
         let popup = self.settings.notify_style == NotifyStyle::Popup;
@@ -84,13 +84,13 @@ impl App {
                     ui.end_row();
                 });
             });
-            changed |= ui.checkbox(&mut self.settings.popup_wait_fullscreen, "Wait while a full-screen app, game or presentation is running").changed();
+            changed |= crate::theme::check(ui, &mut self.settings.popup_wait_fullscreen, "Wait while a full-screen app, game or presentation is running").changed();
         } else {
             hint(ui, "Windows decides where these appear and how they look. They follow Do Not Disturb and stay in the notification center. Pick \"Calendar popup\" to choose the position, colors and size.");
         }
 
         heading(ui, "Sound");
-        changed |= ui.checkbox(&mut self.settings.notify_sound, "Play a sound").changed();
+        changed |= crate::theme::check(ui, &mut self.settings.notify_sound, "Play a sound").changed();
         ui.add_enabled_ui(self.settings.notify_sound, |ui| {
             let mut pick = false;
             let mut preview = false;
@@ -134,7 +134,7 @@ impl App {
                 hint(ui, "Windows plays its own notification sound at its own volume.");
             }
             ui.add_enabled_ui(popup, |ui| {
-                changed |= ui.checkbox(&mut self.settings.notify_repeat, "Keep playing until I snooze or dismiss it").changed();
+                changed |= crate::theme::check(ui, &mut self.settings.notify_repeat, "Keep playing until I snooze or dismiss it").changed();
             });
             if !popup {
                 hint(ui, "Repeating needs the Calendar popup style.");

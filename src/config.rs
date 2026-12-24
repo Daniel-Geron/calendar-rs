@@ -346,7 +346,7 @@ impl Default for Settings {
             window: None,
             view: View::Week,
             week_starts_monday: false,
-            use_24h: false,
+            use_24h: true,
             show_weekends: true,
             theme: ThemePref::System,
             sidebar: true,

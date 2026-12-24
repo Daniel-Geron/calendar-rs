@@ -365,7 +365,7 @@ impl App {
             }
             ui.add_space(4.0);
             egui::CollapsingHeader::new("More settings").id_salt("plan_more").show(ui, |ui| {
-                ui.checkbox(&mut c.vary, "Make each day different")
+                crate::theme::check(ui, &mut c.vary, "Make each day different")
                     .on_hover_text("Varies how long each activity runs and the order. Off: exactly the hours given, in the same order");
                 ui.horizontal(|ui| {
                     ui.label("At most");
@@ -384,8 +384,8 @@ impl App {
                     });
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut c.avoid, "Plan around my events");
-                    ui.checkbox(&mut c.replace, "Replace what I planned before")
+                    crate::theme::check(ui, &mut c.avoid, "Plan around my events");
+                    crate::theme::check(ui, &mut c.replace, "Replace what I planned before")
                         .on_hover_text("Deletes upcoming events this planner added in the same days, so planning again doesn't make duplicates");
                     ui.add_space(10.0);
                     ui.label("Notify me:");

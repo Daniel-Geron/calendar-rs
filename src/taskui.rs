@@ -593,7 +593,7 @@ impl App {
                 ic(ui, icon::TASK);
                 if self.writable(ev) {
                     let what = if ev.recurring() { "Remove the event (this and following) from the calendar" } else { "Remove the event from the calendar" };
-                    ui.checkbox(&mut ed.convert_remove, what);
+                    crate::theme::check(ui, &mut ed.convert_remove, what);
                 } else {
                     ui.label(RichText::new("The event stays in its calendar (you can't change it).").size(12.5).color(pal.dim));
                 }
@@ -617,7 +617,7 @@ impl App {
             }
             ui.add_space(8.0);
             let mut timed = !ed.all_day;
-            if ui.checkbox(&mut timed, "At a time").changed() {
+            if crate::theme::check(ui, &mut timed, "At a time").changed() {
                 ed.all_day = !timed;
             }
         });
@@ -645,7 +645,7 @@ impl App {
         if matches!(ed.task_target, Some(TaskTarget::Google { .. })) && ed.rule.is_none() && future {
             ui.horizontal(|ui| {
                 ui.add_space(30.0);
-                ui.checkbox(&mut ed.task_hide, "Hide from Google Tasks until then");
+                crate::theme::check(ui, &mut ed.task_hide, "Hide from Google Tasks until then");
             });
         }
         ui.horizontal(|ui| {

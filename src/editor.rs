@@ -727,7 +727,7 @@ impl App {
         // ---- all day + repeat
         ui.horizontal(|ui| {
             ui.add_space(30.0);
-            if ui.checkbox(&mut ed.all_day, "All day").changed() {
+            if crate::theme::check(ui, &mut ed.all_day, "All day").changed() {
                 ed.transparent = ed.all_day && ed.orig.is_none();
             }
             ui.add_space(10.0);
@@ -1053,12 +1053,12 @@ impl App {
                     End::Count(_) => 2,
                 };
                 ui.horizontal(|ui| {
-                    if ui.radio(mode == 0, "Never").clicked() {
+                    if crate::theme::radio(ui, mode == 0, "Never").clicked() {
                         r.end = End::Never;
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.radio(mode == 1, "On").clicked() && mode != 1 {
+                    if crate::theme::radio(ui, mode == 1, "On").clicked() && mode != 1 {
                         r.end = End::Until(add_months(sd, 3));
                     }
                     if let End::Until(d) = r.end {
@@ -1068,7 +1068,7 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.radio(mode == 2, "After").clicked() && mode != 2 {
+                    if crate::theme::radio(ui, mode == 2, "After").clicked() && mode != 2 {
                         r.end = End::Count(13);
                     }
                     if let End::Count(n) = &mut r.end {
@@ -1172,9 +1172,9 @@ impl App {
         }
         ui.add_space(10.0);
         ui.label(RichText::new("Guest permissions").font(bold(13.0)));
-        ui.checkbox(&mut ed.guests_can_modify, "Modify event");
-        ui.checkbox(&mut ed.guests_can_invite, "Invite others");
-        ui.checkbox(&mut ed.guests_can_see, "See guest list");
+        crate::theme::check(ui, &mut ed.guests_can_modify, "Modify event");
+        crate::theme::check(ui, &mut ed.guests_can_invite, "Invite others");
+        crate::theme::check(ui, &mut ed.guests_can_see, "See guest list");
     }
 }
 
