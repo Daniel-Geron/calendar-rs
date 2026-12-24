@@ -43,7 +43,7 @@ No Electron, no browser engine, no GPU driver: one ~13 MB `gcal.exe` that opens 
 
 ## Features
 
-- **Day, Week, Month, Year, Schedule** and a **custom view** (2 to 7 days, or 2 to 4 weeks) views, a mini month calendar, optional week numbers, and per-calendar show/hide (right-click a calendar for "Display this only" and its color)
+- **Day, Week, Month, Year and Schedule** views, a **custom view** (2 to 7 days, or 2 to 4 weeks), a mini month calendar, optional week numbers, and per-calendar show/hide (right-click a calendar for "Display this only" and its color)
 - Overlapping events laid out side by side, all-day and multi-day bars, and a red "now" line with the current time beside it
 - **Click or drag on empty space** to add an event right there: a block appears with a small card for the title (Enter saves, **More options** opens the full editor). Drag the block or its edges to change its time before saving. **Drag an event** to move it, or drag its top or bottom edge to stretch it. All-day events and month-view chips can be dragged to other days. Times snap to 15 minutes.
 - **Undo** for deletes and moves (from the toast at the bottom left, or `Ctrl+Z` for five minutes after), and for closing the editor without saving: click outside it (or outside the small card) to go back, and Undo brings back what you typed
