@@ -3,25 +3,37 @@
 //! busy/free, visibility, calendar and color, description, and guests with permissions.
 
 use crate::api;
-use crate::app::{App, Msg, SaveReq, ScopeDialog, ScopedOp};
+use crate::app::{ANY_SCOPE, App, Msg, Scope, ScopeDialog};
+use crate::bidi;
+use crate::edits::{self, Change, Edit, Times};
+use crate::html;
+use crate::inputs::time_box;
 use crate::model::*;
+use crate::planui::{Steps, stepper};
 use crate::recur::{self, End, Freq, Rule};
+use crate::remind::{self, Notify};
+use crate::tasks::Task;
 use crate::theme::{self, bold, icon};
 use crate::views;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
-use egui::{self, Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, Key, Layout, Margin, RichText, Sense, Stroke, TextEdit, vec2};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate};
+use egui::{self, Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, Key, Layout, Margin, RichText, Sense, Stroke, vec2};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]
 pub struct Editor {
+    /// This very editor (a file that's being uploaded has to find it again).
+    pub uid: u64,
     pub key: Option<EvKey>,
     /// The event as it was when the editor opened (None for new events).
     pub orig: Option<Event>,
-    pub orig_cal: String,
     pub cal_id: String,
     pub title: String,
     pub location: String,
     pub description: String,
+    /// The description it began with, the way Google has it (with its formatting).
+    pub html: String,
     pub all_day: bool,
     pub sd: NaiveDate,
     pub sm: u32,
@@ -37,17 +49,26 @@ pub struct Editor {
     // repeat
     pub rule: Option<Rule>,
     pub orig_rule: Option<Rule>,
+    /// The day it was on when it was opened, if its repeat goes along to another one.
+    pub on: Option<NaiveDate>,
     /// Non-RRULE recurrence lines of the series (EXDATE, RDATE) kept as-is.
     pub other_rec: Vec<String>,
-    /// Waiting for the series master to know the current rule.
-    pub rule_loading: bool,
+    /// Waiting for this series, to know how it repeats.
+    pub rule_loading: Option<EvKey>,
+    /// It repeats, but we couldn't find out how.
+    pub rule_unknown: bool,
     pub custom: bool,
-    // notifications
-    pub use_default_rem: bool,
-    pub reminders: Vec<Reminder>,
+    // notifications, and what they were when the editor opened
+    pub notify: Notify,
+    pub notify_was: Notify,
+    /// What it had with a time, while it's all-day (or the other way round).
+    notify_other: Option<Notify>,
     // guests
     pub guests: Vec<Attendee>,
     pub guest_input: String,
+    pub guest_error: Option<String>,
+    /// People from other events (address, name), those you meet most first.
+    pub contacts: Option<Vec<(String, String)>>,
     pub guests_can_modify: bool,
     pub guests_can_invite: bool,
     pub guests_can_see: bool,
@@ -60,12 +81,20 @@ pub struct Editor {
     pub visibility: String,
     // attachments
     pub attachments: Vec<Attachment>,
-    pub uploading: usize,
+    /// Files on their way to Google Drive, one after the other.
+    pub uploads: std::collections::VecDeque<std::path::PathBuf>,
+    /// ...as soon as someone is signed in again.
+    pub uploads_wait: bool,
+    /// The file dialog is open.
+    pub picking: bool,
     pub want_attach: bool,
     // task mode
     pub task: bool,
     pub task_list: String,
-    pub task_target: Option<crate::taskui::TaskTarget>,
+    /// The task as it was when the editor opened (None for a new one).
+    pub task_was: Option<Task>,
+    /// A task without a date.
+    pub undated: bool,
     /// Editing a Google task: take it out of Google Tasks until its date and time.
     pub task_hide: bool,
     /// "Convert to task": the event this task is made from.
@@ -74,86 +103,189 @@ pub struct Editor {
     pub convert_remove: bool,
     /// Days the converted series skipped (its EXDATEs): the task skips them too.
     pub task_skip: Vec<NaiveDate>,
+    /// It's a birthday (see `birthdays.rs`), and what's typed to choose its day.
+    pub birthday: bool,
+    pub typed_day: String,
     /// The content when the editor opened (`content()`), to tell whether anything was changed.
     pub opened_as: String,
 }
 
 impl Editor {
+    /// What's edited here.
+    pub fn what(&self) -> &'static str {
+        match (self.task, self.birthday) {
+            (true, _) => "task",
+            (_, true) => "birthday",
+            _ => "event",
+        }
+    }
+
     /// Everything that can be edited, except the repeat rule (it may load after opening).
     fn content(&self) -> String {
         format!(
             "{:?}",
             (
                 (&self.title, &self.location, &self.description, &self.guest_input, &self.cal_id, &self.task_list),
-                (self.all_day, self.sd, self.sm, self.ed, self.em, &self.color_id, self.task, self.task_hide),
-                (self.use_default_rem, &self.reminders, &self.guests, &self.attachments),
+                (self.all_day, self.sd, self.sm, self.ed, self.em, &self.color_id),
+                (self.task, self.task_hide, self.undated),
+                (&self.notify, &self.guests, &self.attachments),
                 (self.guests_can_modify, self.guests_can_invite, self.guests_can_see),
                 (self.add_meet, self.remove_meet, self.transparent, &self.visibility, self.convert_remove),
             )
         )
     }
 
+    /// How it repeated at first, on the day it is now: what was "weekly on Monday" goes along to
+    /// Tuesday.
+    pub fn usual_rule(&self) -> Option<Rule> {
+        let r = self.orig_rule.as_ref()?;
+        let from = self.on.filter(|d| *d != self.sd);
+        Some(from.and_then(|d| recur::moved(r, d, d, self.sd)).map_or_else(|| r.clone(), |m| m.rule))
+    }
+
+    /// To another day, with how it repeats.
+    pub fn set_day(&mut self, d: NaiveDate) {
+        let same = self.on.is_some() && self.rule == self.usual_rule();
+        let was = std::mem::replace(&mut self.sd, d);
+        self.ed += d - was;
+        self.undated = false;
+        if matches!(self.task_was, Some(Task::Google { .. })) {
+            return; // (that repeats in Google Tasks, the way it does there)
+        }
+        if same {
+            self.rule = self.usual_rule();
+            return;
+        }
+        let Some(r) = &mut self.rule else { return };
+        // (the day it ends on was chosen; that one stays)
+        let end = match r.end {
+            End::Until(u) if u < d => End::Until(add_months(d, 3)),
+            ref e => e.clone(),
+        };
+        if let Some(m) = recur::moved(r, was, was, d) {
+            *r = m.rule;
+        }
+        r.end = end;
+    }
+
+    /// It repeats in a way that's not in the list.
+    pub fn is_custom(&self) -> bool {
+        self.rule.as_ref().is_some_and(|r| !recur::presets(self.sd).contains(r))
+    }
+
+    /// Minutes from the start to the end.
+    fn length(&self) -> i64 {
+        (self.ed - self.sd).num_days() * 1440 + self.em as i64 - self.sm as i64
+    }
+
+    fn set_length(&mut self, minutes: i64) {
+        let end = self.sm as i64 + minutes;
+        self.ed = self.sd + Duration::days(end.div_euclid(1440));
+        self.em = end.rem_euclid(1440) as u32;
+    }
+
+    /// Another start time. It takes as long as before.
+    pub fn set_start(&mut self, minute: u32) {
+        let len = self.length();
+        self.sm = minute;
+        self.set_length(if len < 0 { 60 } else { len });
+    }
+
+    /// Another end time: the first one after the start, unless it's longer than a day anyway.
+    pub fn set_end(&mut self, minute: u32) {
+        if self.length() < 1440 {
+            self.set_length((minute as i64 - self.sm as i64).rem_euclid(1440));
+        } else {
+            self.em = minute;
+        }
+    }
+
+    /// `usual`: how long a new event takes, `now`: the minute of the day if it's today.
+    pub fn set_all_day(&mut self, on: bool, usual: i64, now: Option<u32>) {
+        if self.all_day != on {
+            // ("10 minutes before" means something else for a whole day: the calendar's default
+            // ones take over, and what was chosen comes back with the time)
+            let was = std::mem::take(&mut self.notify);
+            let new = Notify { default: was != Notify::default(), ..Default::default() };
+            self.notify = self.notify_other.replace(was).unwrap_or(new);
+        }
+        self.all_day = on;
+        if self.orig.is_none() {
+            self.transparent = on;
+        }
+        if on {
+            // (one that ends at midnight isn't on the next day)
+            if self.em == 0 && self.ed > self.sd {
+                self.ed -= Duration::days(1);
+            }
+        } else if self.sm == 0 && self.em == 0 {
+            let days = self.ed - self.sd;
+            self.sm = now.map_or(9 * 60, |m| (m / 60 + 1).min(23) * 60);
+            self.set_length(usual);
+            self.ed += days;
+        } else if self.length() <= 0 {
+            self.ed = self.sd + Duration::days(1);
+        }
+    }
+
+    /// It's someone else's event, and only they can change it for everyone.
+    fn guest_only(&self) -> bool {
+        self.orig.as_ref().is_some_and(|o| !o.self_organizer && !o.guests_can_modify && !o.attendees.is_empty())
+    }
+
+    /// Adds the guests that were typed. False if some of it isn't an address (that stays there).
+    pub fn add_guests(&mut self) -> bool {
+        let mut left = vec![];
+        for part in std::mem::take(&mut self.guest_input).split([',', ';', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
+            // "Dan Cohen <dan@example.com>", or just addresses
+            let found: Vec<&str> = match part.split_once('<') {
+                Some((_, mail)) => vec![mail.trim_end_matches('>').trim()],
+                None => part.split_whitespace().collect(),
+            };
+            if !found.iter().all(|m| is_email(m)) {
+                left.push(part.to_string());
+                continue;
+            }
+            for m in found {
+                if !self.guests.iter().any(|g| g.email.eq_ignore_ascii_case(m)) {
+                    let name = self.contacts.iter().flatten().find(|c| c.0.eq_ignore_ascii_case(m) && !c.1.is_empty()).map(|c| c.1.clone());
+                    self.guests.push(Attendee { email: m.to_string(), name, status: "needsAction".into(), ..Default::default() });
+                }
+            }
+        }
+        self.guest_error = left.first().map(|l| format!("\"{l}\" isn't an email address."));
+        self.guest_input = left.join(", ");
+        left.is_empty()
+    }
+
     /// Closing it now would lose something.
-    fn has_changes(&self) -> bool {
-        if self.key.is_none() { !self.is_blank() } else { self.rule != self.orig_rule || self.content() != self.opened_as }
+    pub fn has_changes(&self) -> bool {
+        match self.key {
+            None => !self.is_blank(),
+            Some(_) => self.rule != self.usual_rule() || self.content() != self.opened_as || !self.uploads.is_empty(),
+        }
     }
 
     /// A new event or task with nothing entered (only the prefilled date, time and calendar).
     pub(crate) fn is_blank(&self) -> bool {
         self.key.is_none()
-            && self.task_target.is_none()
             && [&self.title, &self.location, &self.description, &self.guest_input].iter().all(|t| t.trim().is_empty())
             && self.guests.is_empty()
             && self.attachments.is_empty()
-            && self.uploading == 0
+            && self.uploads.is_empty()
             && !self.add_meet
     }
 }
 
-const UNITS: [(i64, &str); 4] = [(10080, "weeks"), (1440, "days"), (60, "hours"), (1, "minutes")];
-
-fn split_minutes(m: i64) -> (i64, i64) {
-    for (u, _) in UNITS {
-        if m >= u && m % u == 0 {
-            return (m / u, u);
-        }
-    }
-    (m, 1)
+fn is_email(s: &str) -> bool {
+    let ok = |s: &str| !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '@' | '<' | '>' | '"' | '(' | ')' | ','));
+    s.split_once('@').is_some_and(|(who, at)| ok(who) && ok(at) && at.contains('.') && !at.starts_with('.') && !at.ends_with('.'))
 }
 
-pub fn describe_reminder(r: &Reminder) -> String {
-    let (n, u) = split_minutes(r.minutes);
-    let unit = UNITS.iter().find(|x| x.0 == u).map(|x| x.1).unwrap_or("minutes");
-    let unit = if n == 1 { unit.trim_end_matches('s') } else { unit };
-    let what = if r.method == "email" { "Email" } else { "Notification" };
-    if r.minutes == 0 { format!("{what} at start") } else { format!("{what} {n} {unit} before") }
-}
-
-fn random_id() -> String {
-    let mut b = [0u8; 12];
-    let _ = getrandom::fill(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-pub fn time_combo(ui: &mut egui::Ui, id: &str, v: &mut u32, base: Option<u32>, h24: bool) {
-    ComboBox::from_id_salt(id)
-        .selected_text(fmt_minutes(*v, h24))
-        .width(if base.is_some() { 150.0 } else { 96.0 })
-        .height(300.0)
-        .show_ui(ui, |ui| {
-            let start = base.map(|b| b + 15 - b % 15).unwrap_or(0);
-            let jump = just_opened(ui).then_some(*v / 15 * 15);
-            for m in (start..24 * 60).step_by(15) {
-                let mut label = fmt_minutes(m, h24);
-                if let Some(b) = base {
-                    label = format!("{label}  ({})", fmt_duration((m - b) as i64));
-                }
-                let r = ui.selectable_value(v, m, label);
-                if jump == Some(m) {
-                    ui.scroll_to_rect_animation(r.rect, Some(Align::Center), egui::style::ScrollAnimation::none());
-                }
-            }
-        });
+/// The next editor's `uid`.
+fn next_uid() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// True in the first frames `ui` (a dropdown's list) is on screen: time to scroll to what's
@@ -178,13 +310,14 @@ impl App {
     pub fn blank_editor(&self, cal: String, start: DateTime<Local>, end: DateTime<Local>, all_day: bool) -> Editor {
         let ed = if all_day { (end - Duration::days(1)).date_naive().max(start.date_naive()) } else { end.date_naive() };
         Editor {
+            uid: next_uid(),
             key: None,
             orig: None,
-            orig_cal: cal.clone(),
             cal_id: cal,
             title: String::new(),
             location: String::new(),
             description: String::new(),
+            html: String::new(),
             all_day,
             sd: start.date_naive(),
             sm: minute_of_day(&start),
@@ -197,13 +330,18 @@ impl App {
             error: None,
             rule: None,
             orig_rule: None,
+            on: None,
             other_rec: vec![],
-            rule_loading: false,
+            rule_loading: None,
+            rule_unknown: false,
             custom: false,
-            use_default_rem: true,
-            reminders: vec![],
+            notify: Notify { default: true, ..Default::default() },
+            notify_was: Notify { default: true, ..Default::default() },
+            notify_other: None,
             guests: vec![],
             guest_input: String::new(),
+            guest_error: None,
+            contacts: None,
             guests_can_modify: false,
             guests_can_invite: true,
             guests_can_see: true,
@@ -213,15 +351,20 @@ impl App {
             transparent: all_day,
             visibility: "default".into(),
             attachments: vec![],
-            uploading: 0,
+            uploads: Default::default(),
+            uploads_wait: false,
+            picking: false,
             want_attach: false,
             task: false,
             task_list: self.default_task_list(),
-            task_target: None,
+            task_was: None,
+            undated: false,
             task_hide: false,
             convert_from: None,
             convert_remove: false,
             task_skip: vec![],
+            birthday: false,
+            typed_day: String::new(),
             opened_as: String::new(),
         }
     }
@@ -231,10 +374,11 @@ impl App {
         e.title = ev.title.clone();
         e.location = ev.location.clone();
         e.description = strip_html(&ev.description);
+        e.html = ev.description.clone();
         e.ed = if ev.all_day { ev.last_date() } else { ev.end.date_naive() };
         e.color_id = ev.color_id.clone();
-        e.use_default_rem = ev.use_default_reminders;
-        e.reminders = ev.reminders.clone();
+        e.notify = Notify::of(ev, self.default_reminders(&ev.cal_id));
+        e.notify_was = e.notify.clone();
         e.guests = ev.attendees.clone();
         e.guests_can_modify = ev.guests_can_modify;
         e.guests_can_invite = ev.guests_can_invite;
@@ -254,16 +398,45 @@ impl App {
         let mut e = self.editor_from(ev);
         e.key = Some(ev.key());
         e.orig = Some(ev.clone());
-        if let Some(sid) = &ev.recurring_event_id {
-            let mk = (ev.cal_id.clone(), sid.clone());
-            if let Some(m) = self.masters.get(&mk) {
-                fill_rule(&mut e, m);
-            } else {
-                e.rule_loading = true;
-                self.fetch_master(mk);
-            }
+        e.on = Some(ev.start_date());
+        e.birthday = ev.birthday();
+        if !e.birthday {
+            self.load_rule(&mut e, ev);
+        } else if let Some(sid) = &ev.recurring_event_id {
+            self.fetch_master((ev.cal_id.clone(), sid.clone())); // (to show a change right away)
         }
         self.editor = Some(e);
+    }
+
+    /// How a series repeats is in the series itself, which may have to be fetched first.
+    pub fn load_rule(&mut self, e: &mut Editor, ev: &Event) {
+        let Some(sid) = &ev.recurring_event_id else { return };
+        let key = (ev.cal_id.clone(), sid.clone());
+        e.rule_loading = Some(key.clone());
+        self.fetch_master(key);
+        self.rule_arrived(e);
+    }
+
+    /// Takes the rule over once it's there.
+    fn rule_arrived(&self, e: &mut Editor) {
+        let Some(key) = &e.rule_loading else { return };
+        if let Some(m) = self.masters.get(key) {
+            match (e.task, e.orig.is_some()) {
+                (true, _) => fill_rule_for_task(e, m),
+                (false, true) => fill_rule(e, m),
+                (false, false) => {
+                    // a copy: the same from this day on
+                    fill_rule(e, m);
+                    e.rule = task_rule(m);
+                    e.orig_rule = None;
+                    e.other_rec.clear();
+                }
+            }
+            e.rule_loading = None;
+        } else if !self.master_pending.contains(key) {
+            e.rule_loading = None;
+            e.rule_unknown = true;
+        }
     }
 
     pub fn open_duplicate(&mut self, ev: &Event) {
@@ -274,8 +447,7 @@ impl App {
         let mut e = self.editor_from(ev);
         if !self.cal(&ev.cal_id).is_some_and(|c| c.writable) {
             if let Some(c) = self.default_cal() {
-                e.cal_id = c.clone();
-                e.orig_cal = c;
+                e.cal_id = c;
             }
         }
         // a copy gets its own Meet link and no responses
@@ -285,13 +457,7 @@ impl App {
             g.status = "needsAction".into();
         }
         e.guests.retain(|g| !g.is_self);
-        if let Some(sid) = &ev.recurring_event_id {
-            if let Some(m) = self.masters.get(&(ev.cal_id.clone(), sid.clone())) {
-                fill_rule(&mut e, m);
-                e.orig_rule = None;
-                e.other_rec.clear();
-            }
-        }
+        self.load_rule(&mut e, ev);
         self.editor = Some(e);
     }
 
@@ -317,170 +483,106 @@ impl App {
 
     /// Validates the editor and sends it. Returns false if the editor should stay open.
     pub fn save_editor(&mut self, ed: &mut Editor) -> bool {
-        if ed.task {
-            if ed.rule_loading {
-                ed.error = Some("Still loading the repeat settings…".into());
-                return false;
-            }
-            let ok = self.save_task(ed);
-            if ok {
-                if let Some(ev) = ed.convert_from.take() {
-                    self.finish_convert(ev, ed.convert_remove, ed.rule.is_some());
-                }
-            }
-            return ok;
-        }
-        if ed.uploading > 0 {
-            ed.error = Some("Wait for the attachment to finish uploading.".into());
-            return false;
-        }
-        let (start, end) = Self::editor_times(ed);
-        if end < start || (ed.all_day && ed.ed < ed.sd) {
-            ed.error = Some("The event ends before it starts.".into());
-            return false;
-        }
-        if ed.rule_loading {
+        ed.error = None;
+        if ed.rule_loading.is_some() {
             ed.error = Some("Still loading the repeat settings…".into());
             return false;
         }
-        if let Some(r) = &ed.rule {
-            if r.freq == Freq::Weekly && r.byday.is_empty() {
-                ed.error = Some("Pick at least one day of the week to repeat on.".into());
-                return false;
+        if ed.rule != ed.usual_rule() {
+            ed.rule = ed.rule.take().map(|r| r.with_weeks(self.settings.week_starts_monday));
+        }
+        match ed.convert_from.clone() {
+            _ if ed.birthday => self.save_birthday(ed),
+            _ if !ed.task => self.save_event(ed),
+            Some(ev) => self.convert(ed, ev),
+            None => self.save_task(ed),
+        }
+    }
+
+    fn save_event(&mut self, ed: &mut Editor) -> bool {
+        let (start, end) = Self::editor_times(ed);
+        let guests = ed.add_guests();
+        ed.error = match &ed.rule {
+            _ if !ed.uploads.is_empty() => Some("Wait for the attachment to finish uploading, or stop it.".into()),
+            _ if ed.attachments.len() > crate::files::MOST => Some(format!("An event can have {} files at most.", crate::files::MOST)),
+            _ if end < start || (ed.all_day && ed.ed < ed.sd) => Some("The event ends before it starts.".into()),
+            Some(r) if r.freq == Freq::Weekly && r.byday.is_empty() => Some("Pick at least one day of the week to repeat on.".into()),
+            _ if !guests => ed.guest_error.clone(),
+            _ => None,
+        };
+        if ed.error.is_some() {
+            return false;
+        }
+
+        // What's typed the same way stays exactly what it was.
+        let text = |new: &str, old: Option<&String>| old.filter(|o| o.trim() == new.trim()).cloned().unwrap_or_else(|| new.trim().to_string());
+        let o = ed.orig.as_ref();
+        let (use_default, reminders) = match o {
+            Some(o) if ed.notify == ed.notify_was && o.all_day == ed.all_day && o.cal_id == ed.cal_id => (o.use_default_reminders, o.reminders.clone()),
+            _ => ed.notify.reminders(self.default_reminders(&ed.cal_id), ed.all_day),
+        };
+        let mut new = o.cloned().unwrap_or_else(|| Event { id: edits::new_id(), self_organizer: true, ..Default::default() });
+        new.title = text(&ed.title, o.map(|o| &o.title));
+        new.location = text(&ed.location, o.map(|o| &o.location));
+        new.description = html::edit(&ed.html, &ed.description);
+        (new.start, new.end, new.all_day) = (start, end, ed.all_day);
+        new.cal_id = ed.cal_id.clone();
+        new.color_id = ed.color_id.clone();
+        (new.use_default_reminders, new.reminders) = (use_default, reminders);
+        new.notify_end = ed.notify.end && !ed.all_day;
+        new.attendees = ed.guests.clone();
+        new.guests_can_modify = ed.guests_can_modify;
+        new.guests_can_invite = ed.guests_can_invite;
+        new.guests_can_see = ed.guests_can_see;
+        new.transparent = ed.transparent;
+        new.visibility = ed.visibility.clone();
+        new.attachments = ed.attachments.clone();
+
+        let lines = |ed: &Editor| match &ed.rule {
+            Some(r) => std::iter::once(r.to_rrule(ed.all_day)).chain(ed.other_rec.iter().cloned()).collect(),
+            None => vec![],
+        };
+        let draft = Some(Box::new(ed.clone()));
+        let Some(orig) = ed.orig.clone() else {
+            let rule: Vec<String> = lines(ed);
+            if !rule.is_empty() {
+                let t = edits::on(&Times::of(&new), edits::first_day(&rule, ed.sd));
+                (new.start, new.end) = (t.start, t.end);
             }
-        }
-        let tz = self.cal(&ed.cal_id).and_then(|c| c.time_zone.clone());
-        let tz_ref = if ed.rule.is_some() { tz.as_deref() } else { None };
-        let mut body = json!({
-            "summary": ed.title.trim(),
-            "location": ed.location.trim(),
-            "description": ed.description,
-            "start": api::time_json_tz(ed.all_day, &start, tz_ref),
-            "end": api::time_json_tz(ed.all_day, &end, tz_ref),
-            "colorId": ed.color_id.clone().map(Value::String).unwrap_or(Value::Null),
-            "reminders": api::reminders_json(ed.use_default_rem, &ed.reminders),
-            "transparency": if ed.transparent { "transparent" } else { "opaque" },
-            "visibility": ed.visibility,
-            "guestsCanModify": ed.guests_can_modify,
-            "guestsCanInviteOthers": ed.guests_can_invite,
-            "guestsCanSeeOtherGuests": ed.guests_can_see,
-            "attendees": ed.guests.iter().map(|g| {
-                let mut a = json!({ "email": g.email, "optional": g.optional });
-                if g.status != "needsAction" || g.is_self {
-                    a["responseStatus"] = json!(g.status);
-                }
-                a
-            }).collect::<Vec<_>>(),
-        });
-        if !ed.attachments.is_empty() || ed.orig.as_ref().is_some_and(|o| !o.attachments.is_empty()) {
-            body["attachments"] = api::attachments_json(&ed.attachments);
-        }
-        if ed.add_meet {
-            body["conferenceData"] = json!({
-                "createRequest": { "requestId": random_id(), "conferenceSolutionKey": { "type": "hangoutsMeet" } }
-            });
-        } else if ed.remove_meet {
-            body["conferenceData"] = Value::Null;
-        }
-        let rule_changed = ed.rule != ed.orig_rule;
-        let rec_lines = |all_day: bool| -> Vec<String> {
-            match &ed.rule {
-                Some(r) => {
-                    let mut v = vec![r.to_rrule(all_day)];
-                    v.extend(ed.other_rec.iter().cloned());
-                    v
-                }
-                None => vec![],
+            let mut body = api::event_body(&new);
+            body["id"] = json!(new.id);
+            if ed.add_meet {
+                body["conferenceData"] = edits::meet_request();
             }
+            if !rule.is_empty() {
+                let tz = self.cal(&ed.cal_id).and_then(|c| c.time_zone.clone());
+                body["start"] = api::strip_null(api::time_json_tz(new.all_day, &new.start, tz.as_deref()));
+                body["end"] = api::strip_null(api::time_json_tz(new.all_day, &new.end, tz.as_deref()));
+                body["recurrence"] = json!(edits::lines_there(&rule, &Times::of(&new), tz.as_deref()));
+            }
+            let said = if rule.is_empty() { "Event created" } else { "Repeating event created" };
+            self.add_event(new, body, said, draft);
+            return true;
         };
 
-        // Optimistic local copy so the UI updates immediately.
-        let mut local = ed.orig.clone().unwrap_or_else(|| Event {
-            id: format!("local-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)),
-            self_organizer: true,
-            ..Default::default()
-        });
-        let old_key = local.key();
-        local.cal_id = ed.cal_id.clone();
-        local.title = ed.title.trim().to_string();
-        local.location = ed.location.trim().to_string();
-        local.description = ed.description.clone();
-        local.all_day = ed.all_day;
-        local.start = start;
-        local.end = end;
-        local.color_id = ed.color_id.clone();
-        local.use_default_reminders = ed.use_default_rem;
-        local.reminders = ed.reminders.clone();
-        local.attendees = ed.guests.clone();
-        local.transparent = ed.transparent;
-        local.visibility = ed.visibility.clone();
-        local.guests_can_modify = ed.guests_can_modify;
-        local.guests_can_invite = ed.guests_can_invite;
-        local.guests_can_see = ed.guests_can_see;
-        local.attachments = ed.attachments.clone();
-        if ed.remove_meet {
-            local.meet = None;
+        let mut c = Change::between(&orig, &new);
+        if ed.add_meet || ed.remove_meet {
+            let (new, old) = if ed.add_meet { (edits::meet_request(), Value::Null) } else { (Value::Null, edits::meet_request()) };
+            c.body.insert("conferenceData".into(), new);
+            c.was.insert("conferenceData".into(), old);
         }
-
-        // Instance of a recurring series: ask which occurrences to change.
-        if let Some(orig) = ed.orig.clone().filter(|o| o.recurring()) {
-            let mut body = body;
-            if ed.cal_id != orig.cal_id {
-                ed.error = Some("Recurring events can't be moved to another calendar here.".into());
-                return false;
-            }
-            let new_rec = rule_changed.then(|| rec_lines(ed.all_day));
-            if new_rec.is_some() {
-                body["start"] = api::time_json_tz(ed.all_day, &start, tz.as_deref());
-                body["end"] = api::time_json_tz(ed.all_day, &end, tz.as_deref());
-            }
-            self.scope = Some(ScopeDialog {
-                ev: orig,
-                op: ScopedOp::Save(Box::new(SaveReq { body, new_rec, start, end, all_day: ed.all_day, local: Box::new(local) })),
-                allow_this: !rule_changed,
-                choice: if rule_changed { crate::app::Scope::Following } else { crate::app::Scope::This },
-            });
+        if ed.rule != ed.usual_rule() {
+            c.rule = Some(lines(ed));
+        }
+        if c.is_empty() {
+            return true; // nothing was changed
+        }
+        if !orig.recurring() {
+            self.change_event(orig, &c, "Event saved", draft);
             return true;
         }
-
-        if ed.rule.is_some() && (rule_changed || ed.orig.is_none()) {
-            body["recurrence"] = json!(rec_lines(ed.all_day));
-        }
-        let becomes_series = body.get("recurrence").is_some();
-
-        self.remove_local(&old_key);
-        if !becomes_series || self.demo {
-            self.insert_local(local.clone());
-        }
-        if self.demo {
-            return true;
-        }
-        let new_key = local.key();
-        let dest = ed.cal_id.clone();
-        let refetch = vec![ed.orig_cal.clone(), dest.clone()];
-        match ed.key.clone() {
-            None => {
-                let body = strip_nulls(body);
-                let note = if becomes_series { "Recurring event created" } else { "Event created" };
-                self.notify(note.into());
-                self.mutate(Some(new_key), refetch, move |api| {
-                    let e = api.insert(&dest, &body)?;
-                    Ok(if becomes_series { None } else { Some(e) })
-                });
-            }
-            Some((cal, id)) => {
-                let moved = cal != dest;
-                self.notify("Event saved".into());
-                self.mutate(Some(new_key), refetch, move |api| {
-                    let mut id = id;
-                    if moved {
-                        id = api.move_to(&cal, &id, &dest)?.id;
-                    }
-                    let e = api.patch(&dest, &id, &body)?;
-                    Ok(if becomes_series { None } else { Some(e) })
-                });
-            }
-        }
+        let allow: &'static [Scope] = if c.rule.is_some() { &[Scope::Following, Scope::All] } else { ANY_SCOPE };
+        self.scope = Some(ScopeDialog { ev: orig, edit: Edit::Change(Box::new(c)), task: None, allow, choice: allow[0], draft });
         true
     }
 
@@ -491,31 +593,21 @@ impl App {
         if ed.opened_as.is_empty() {
             ed.opened_as = ed.content();
         }
-        // series rule arrived?
-        if ed.rule_loading {
-            if let Some(o) = ed.orig.as_ref().or(ed.convert_from.as_ref()) {
-                if let Some(m) = o.recurring_event_id.as_ref().and_then(|s| self.masters.get(&(o.cal_id.clone(), s.clone()))) {
-                    if ed.task {
-                        fill_rule_for_task(&mut ed, &m.clone());
-                    } else {
-                        fill_rule(&mut ed, &m.clone());
-                    }
-                    ed.rule_loading = false;
-                } else if o.recurring_event_id.as_ref().is_some_and(|s| !self.master_pending.contains(&(o.cal_id.clone(), s.clone()))) {
-                    // fetch failed: treat the rule as unknown but unchanged
-                    ed.rule_loading = false;
-                }
-            }
-        }
+        self.rule_arrived(&mut ed);
+        // (Esc closes an open list first)
+        let list_open = egui::Popup::is_any_open(ctx);
         let pal = self.pal;
         let h24 = self.settings.use_24h;
         let monday = self.settings.week_starts_monday;
         let writable: Vec<Calendar> = self.calendars.iter().filter(|c| c.writable).cloned().collect();
-        let mut keep = true;
-        let mut save = false;
+        let (mut keep, mut save, mut delete) = (true, false, false);
         let screen = ctx.content_rect();
-        let wide = screen.width() > 900.0 && !ed.task;
-        let w = if ed.task { 560.0f32.min(screen.width() - 60.0) } else if wide { 860.0 } else { (screen.width() - 60.0).max(420.0) };
+        let wide = screen.width() > 900.0 && !ed.task && !ed.birthday;
+        let w = match ed.what() {
+            "task" => 560.0f32.min(screen.width() - 60.0),
+            "birthday" => 420.0,
+            _ => if wide { 860.0 } else { (screen.width() - 60.0).max(420.0) },
+        };
 
         let resp = egui::Modal::new(Id::unique("editor"))
             .frame(
@@ -529,6 +621,8 @@ impl App {
                 ui.horizontal(|ui| {
                     if ed.convert_from.is_some() {
                         ui.label(RichText::new("Convert to task").size(13.0).color(pal.dim));
+                    } else if ed.birthday && ed.key.is_none() {
+                        ui.label(RichText::new("New birthday").size(13.0).color(pal.dim));
                     } else if ed.key.is_none() {
                         // Google Calendar's "Event | Task" switch
                         for (task, label) in [(false, "Event"), (true, "Task")] {
@@ -540,19 +634,17 @@ impl App {
                                 .min_size(vec2(64.0, 28.0));
                             if ui.add(b).clicked() && !sel {
                                 ed.task = task;
-                                if task {
-                                    // tasks are added for the day (time optional), like Google Calendar
-                                    ed.ed = ed.sd;
-                                }
+                                ed.error = None;
+                                ed.undated = false;
                             }
                         }
                     } else {
-                        let what = if ed.task { "Edit task" } else { "Edit event" };
-                        ui.label(RichText::new(what).size(13.0).color(pal.dim));
+                        ui.label(RichText::new(format!("Edit {}", ed.what())).size(13.0).color(pal.dim));
                     }
                 });
-                let title = crate::bidi::text_edit(ui, &mut ed.title, theme::font(22.0), false, "title", |t| {
-                    t.hint_text("Add title").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8))
+                let hint = if ed.birthday { "Dana's birthday" } else { "Add title" };
+                let title = bidi::text_edit(ui, &mut ed.title, theme::font(22.0), false, "title", |t| {
+                    t.hint_text(RichText::new(hint).size(22.0)).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8))
                 });
                 if ed.first_frame {
                     title.request_focus();
@@ -573,10 +665,15 @@ impl App {
                                 self.task_main(ui, &mut ed, h24, monday);
                                 return;
                             }
+                            if ed.birthday {
+                                self.birthday_main(ui, &mut ed, monday);
+                                return;
+                            }
                             self.editor_main(ui, &mut ed, &writable, h24, monday);
                             if !wide {
                                 ui.separator();
                                 self.editor_guests(ui, &mut ed);
+                                ui.add_space(8.0);
                             }
                         });
                     });
@@ -609,33 +706,40 @@ impl App {
                     if ui.add(c).clicked() {
                         keep = false;
                     }
-                    if !ed.guests.is_empty() && !ed.task {
-                        ui.label(RichText::new("Guests will get an email about changes").size(12.0).color(pal.dim));
+                    if !ed.task && ed.guests.iter().any(|g| !g.is_self) {
+                        let text = if ed.guest_only() { "You're a guest: what you change is only for you" } else { "Guests will get an email about changes" };
+                        ui.label(RichText::new(text).size(12.0).color(pal.dim));
+                    }
+                    if ed.key.is_some() {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let b = Button::new(RichText::new(format!("{}   Delete", icon::DELETE)).color(pal.dim)).frame(false).min_size(vec2(0.0, 36.0));
+                            delete |= ui.add(b).on_hover_text(format!("Delete this {}", ed.what())).clicked();
+                        });
                     }
                 });
             });
 
         // Clicking outside always closes it; changes can be brought back with Undo.
         crate::anim::pop(ctx, "editor", resp.response.layer_id, resp.response.rect, 10.0);
-        if resp.backdrop_response.clicked() && resp.is_top_modal && !resp.any_popup_open {
-            if ed.picker != 0 {
+        let outside = resp.backdrop_response.clicked() && resp.is_top_modal && !resp.any_popup_open;
+        if outside || ctx.input(|i| i.key_pressed(Key::Escape)) && !list_open {
+            if ed.picker != 0 && !ed.birthday {
                 ed.picker = 0;
             } else {
                 keep = false;
             }
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if ed.picker != 0 {
-                ed.picker = 0;
-            } else {
-                keep = false;
-            }
-        }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Enter)) {
+        if ctx.input(|i| i.modifiers.command && (i.key_pressed(Key::Enter) || i.key_pressed(Key::S))) {
             save = true;
         }
+        if let (true, Some(key)) = (delete, ed.key.clone()) {
+            self.request_delete(key);
+            if let Some(d) = &mut self.scope {
+                d.draft = Some(Box::new(ed)); // (back to it if they don't delete it after all)
+            }
+            return;
+        }
         if save {
-            self.forget_undo(); // saving may offer its own
             keep = !self.save_editor(&mut ed);
         }
         if keep {
@@ -649,10 +753,11 @@ impl App {
     /// something was typed or changed.
     pub fn discard_editor(&mut self, ed: Editor, card: Option<egui::Rect>) {
         if ed.has_changes() {
-            let msg = match (ed.key.is_some(), ed.task) {
-                (true, _) => "Changes not saved",
-                (false, true) => "Task not saved",
-                (false, false) => "Event not saved",
+            let msg = match ed.what() {
+                _ if ed.key.is_some() => "Changes not saved",
+                "task" => "Task not saved",
+                "birthday" => "Birthday not saved",
+                _ => "Event not saved",
             };
             self.notify_undo(msg, crate::app::Undo::Discard(Box::new(ed), card));
         }
@@ -660,9 +765,8 @@ impl App {
 
     /// Undo of closing the editor: opens it again as it was.
     pub fn reopen_editor(&mut self, mut ed: Editor, card: Option<egui::Rect>) {
-        self.popup = None;
+        (self.popup, self.modal) = (None, None);
         ed.first_frame = true;
-        ed.uploading = 0; // an upload that was running had nowhere to go
         let open = self.editor.take().map(|e| (e, None)).or(self.quick.take().map(|q| (q.ed, Some(q.anchor))));
         match card {
             Some(anchor) => self.quick = Some(crate::quick::Quick { ed, anchor, opened: self.frame_nr, reveal: false }),
@@ -676,7 +780,7 @@ impl App {
     fn editor_main(&mut self, ui: &mut egui::Ui, ed: &mut Editor, writable: &[Calendar], h24: bool, monday: bool) {
         let pal = self.pal;
         let ic = |ui: &mut egui::Ui, s: &str| {
-            ui.add_sized([24.0, 22.0], egui::Label::new(RichText::new(s).size(16.0).color(pal.dim)));
+            ui.add_sized([24.0, 30.0], egui::Label::new(RichText::new(s).size(16.0).color(pal.dim)));
         };
 
         // ---- when
@@ -687,21 +791,16 @@ impl App {
                 ed.picker_month = month_start(ym_of(ed.sd));
             }
             if !ed.all_day {
-                let before = ed.sm;
-                time_combo(ui, "start_t", &mut ed.sm, None, h24);
-                if before != ed.sm && ed.sd == ed.ed {
-                    let dur = ed.em as i64 - before as i64;
-                    let ne = ed.sm as i64 + dur.max(15);
-                    if ne < 24 * 60 {
-                        ed.em = ne as u32;
-                    } else {
-                        ed.ed = ed.sd + Duration::days(1);
-                        ed.em = (ne - 24 * 60) as u32;
-                    }
+                let mut m = ed.sm;
+                if time_box(ui, "start_t", &mut m, None, h24) {
+                    ed.set_start(m);
                 }
                 ui.label("–");
-                let base = if ed.sd == ed.ed { Some(ed.sm) } else { None };
-                time_combo(ui, "end_t", &mut ed.em, base, h24);
+                let mut m = ed.em;
+                let short = (0..1440).contains(&ed.length());
+                if time_box(ui, "end_t", &mut m, short.then_some(ed.sm), h24) {
+                    ed.set_end(m);
+                }
             } else {
                 ui.label("–");
             }
@@ -717,15 +816,13 @@ impl App {
         });
         if ed.picker == 1 || ed.picker == 2 {
             ui.horizontal(|ui| {
-                ui.add_space(30.0);
+                ui.add_space(32.0);
                 ui.vertical(|ui| {
                     ui.set_width(220.0);
                     let sel = if ed.picker == 1 { ed.sd } else { ed.ed };
                     if let Some(d) = views::mini_month(ui, "editor", &mut ed.picker_month, sel, self.today, monday, pal, None, true, None) {
                         if ed.picker == 1 {
-                            let delta = d - ed.sd;
-                            ed.sd = d;
-                            ed.ed += delta;
+                            ed.set_day(d);
                         } else {
                             ed.ed = d;
                         }
@@ -737,26 +834,31 @@ impl App {
 
         // ---- all day + repeat
         ui.horizontal(|ui| {
-            ui.add_space(30.0);
-            if crate::theme::check(ui, &mut ed.all_day, "All day").changed() {
-                ed.transparent = ed.all_day && ed.orig.is_none();
+            ui.add_space(32.0);
+            let mut on = ed.all_day;
+            if crate::theme::check(ui, &mut on, "All day").changed() {
+                ed.set_all_day(on, self.new_event_len(), (ed.sd == self.today).then(|| minute_of_day(&right_now())));
             }
             ui.add_space(10.0);
-            if ed.rule_loading {
-                ui.add(egui::Spinner::new().size(14.0));
-                ui.label(RichText::new("Loading repeat…").color(pal.dim));
-            } else {
-                self.repeat_combo(ui, ed);
-            }
+            self.repeat_combo(ui, ed);
         });
         if ed.custom && ed.rule.is_some() {
             self.custom_rule(ui, ed, monday);
         }
-        if ed.orig.as_ref().is_some_and(|o| o.recurring()) && !ed.rule_loading {
+        let note = |ui: &mut egui::Ui, text: String| {
             ui.horizontal(|ui| {
-                ui.add_space(30.0);
-                ui.label(RichText::new("Recurring event: you'll choose which occurrences to change when you save.").size(12.0).color(pal.dim));
+                ui.add_space(32.0);
+                crate::app::bidi_text(ui, &text, theme::font(12.0), pal.dim, 2);
             });
+        };
+        if let Some(d) = ed.rule.as_ref().map(|r| r.first_from(ed.sd)).filter(|d| *d != ed.sd) {
+            note(ui, format!("The first one is on {}.", d.format("%A, %B %-d")));
+        }
+        if ed.orig.as_ref().is_some_and(|o| o.recurring()) && ed.rule_loading.is_none() {
+            note(ui, "Repeating event: you'll choose which ones to change when you save.".into());
+        }
+        if let Some(text) = self.same_time(ed) {
+            note(ui, text);
         }
 
         // ---- conferencing
@@ -772,7 +874,7 @@ impl App {
                 }
             } else if ed.add_meet {
                 ui.label(RichText::new("A Google Meet link will be added").color(pal.text));
-                if ui.small_button(icon::CLOSE).on_hover_text("Don't add").clicked() {
+                if crate::app::small_icon(ui, icon::CLOSE, "Don't add").clicked() {
                     ed.add_meet = false;
                 }
             } else {
@@ -787,119 +889,42 @@ impl App {
         // ---- location
         ui.horizontal(|ui| {
             ic(ui, icon::PIN);
-            crate::bidi::text_edit(ui, &mut ed.location, theme::font(14.0), false, "location", |t| t.hint_text("Add location").desired_width(f32::INFINITY));
+            bidi::text_edit(ui, &mut ed.location, theme::font(14.0), false, "location", |t| t.hint_text("Add location").desired_width(f32::INFINITY));
         });
 
         // ---- notifications
         ui.horizontal_top(|ui| {
             ic(ui, icon::BELL);
-            ui.vertical(|ui| {
-                let cal_defaults = self.cal(&ed.cal_id).map(|c| c.default_reminders.clone()).unwrap_or_default();
-                if ed.use_default_rem {
-                    let desc = if ed.all_day || cal_defaults.is_empty() {
-                        "Default notifications (none)".to_string()
-                    } else {
-                        let v: Vec<String> = cal_defaults.iter().map(describe_reminder).collect();
-                        format!("Default: {}", v.join(", "))
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(desc);
-                        if ui.small_button("Customize").clicked() {
-                            ed.use_default_rem = false;
-                            ed.reminders = if ed.all_day { vec![] } else { cal_defaults.clone() };
-                        }
-                    });
-                } else {
-                    let mut remove = None;
-                    for (i, r) in ed.reminders.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ComboBox::from_id_salt(("rem_m", i))
-                                .selected_text(if r.method == "email" { "Email" } else { "Notification" })
-                                .width(110.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut r.method, "popup".to_string(), "Notification");
-                                    ui.selectable_value(&mut r.method, "email".to_string(), "Email");
-                                });
-                            let (mut n, mut u) = split_minutes(r.minutes);
-                            let before = (n, u);
-                            ui.add(egui::DragValue::new(&mut n).range(0..=40320 / u.max(1)).speed(0.2));
-                            ComboBox::from_id_salt(("rem_u", i))
-                                .selected_text(UNITS.iter().find(|x| x.0 == u).map(|x| x.1).unwrap_or("minutes"))
-                                .width(90.0)
-                                .show_ui(ui, |ui| {
-                                    for (val, name) in UNITS.iter().rev() {
-                                        ui.selectable_value(&mut u, *val, *name);
-                                    }
-                                });
-                            if (n, u) != before {
-                                r.minutes = (n * u).clamp(0, 40320);
-                            }
-                            ui.label("before");
-                            if ui.small_button(icon::CLOSE).on_hover_text("Remove notification").clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                    }
-                    if let Some(i) = remove {
-                        ed.reminders.remove(i);
-                    }
-                    ui.horizontal(|ui| {
-                        if ed.reminders.len() < 5 && ui.small_button("Add notification").clicked() {
-                            ed.reminders.push(Reminder { method: "popup".into(), minutes: if ed.all_day { 1440 } else { 10 } });
-                        }
-                        if ui.small_button("Use default").clicked() {
-                            ed.use_default_rem = true;
-                        }
-                    });
-                }
-            });
+            ui.vertical(|ui| remind::notify_ui(ui, &mut ed.notify, &self.notify_look(&ed.cal_id, ed.all_day, false)));
         });
 
         // ---- calendar + color
         ui.horizontal(|ui| {
             ic(ui, icon::CALENDAR);
             let cur = writable.iter().find(|c| c.id == ed.cal_id);
-            let cur_name = cur.map(|c| c.name.clone()).unwrap_or_default();
-            ComboBox::from_id_salt("cal").selected_text(cur_name).width(220.0).show_ui(ui, |ui| {
-                for c in writable {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 6.0, rgb(c.color));
-                        ui.selectable_value(&mut ed.cal_id, c.id.clone(), &c.name);
-                    });
-                }
+            let dot = |ui: &mut egui::Ui, c: Color32| {
+                let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 6.0, c);
+            };
+            dot(ui, cur.map_or(pal.accent, |c| rgb(c.color)));
+            let name = cur.map(|c| c.name.clone()).or_else(|| self.cal(&ed.cal_id).map(|c| c.name.clone())).unwrap_or_default();
+            // (only who made an event can move it)
+            let own = ed.orig.as_ref().is_none_or(|o| o.self_organizer || o.attendees.is_empty());
+            let shown = ui.add_enabled_ui(own, |ui| {
+                ComboBox::from_id_salt("cal").selected_text(bidi::one_line(ui, &name, 180.0)).width(200.0).show_ui(ui, |ui| {
+                    for c in writable {
+                        if crate::planui::menu_row(ui, pal, rgb(c.color), &c.name, c.id == ed.cal_id).clicked() {
+                            ed.cal_id = c.id.clone();
+                            ui.close();
+                        }
+                    }
+                });
             });
-            let cal_color = cur.map(|c| rgb(c.color)).unwrap_or(pal.accent);
-            let shown = ed.color_id.as_deref().and_then(event_color).unwrap_or(cal_color);
-            let labels = self.settings.labels.clone();
-            let name = ed
-                .color_id
-                .as_deref()
-                .and_then(|id| labels.iter().find(|l| l.color == id).map(|l| l.name.as_str()).or_else(|| EVENT_COLORS.iter().find(|c| c.0 == id).map(|c| c.1)))
-                .unwrap_or("Calendar color")
-                .to_string();
+            if !own {
+                shown.response.on_hover_text("Only who organizes it can put it in another calendar.");
+            }
             ui.add_space(6.0);
-            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 7.0, shown);
-            ComboBox::from_id_salt("color").selected_text(name).width(140.0).show_ui(ui, |ui| {
-                let mut pick = |ui: &mut egui::Ui, id: Option<String>, label: &str, col: Color32| {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 6.0, col);
-                        ui.selectable_value(&mut ed.color_id, id, label);
-                    });
-                };
-                pick(ui, None, "Calendar color", cal_color);
-                for l in &labels {
-                    pick(ui, Some(l.color.clone()), &l.name, event_color(&l.color).unwrap_or(cal_color));
-                }
-                if !labels.is_empty() {
-                    ui.separator();
-                }
-                for (id, label, c) in EVENT_COLORS {
-                    pick(ui, Some(id.to_string()), label, rgb(c));
-                }
-            });
+            self.color_combo(ui, ed);
         });
 
         // ---- busy / visibility
@@ -929,7 +954,7 @@ impl App {
         // ---- description
         ui.horizontal_top(|ui| {
             ic(ui, icon::TEXT);
-            crate::bidi::text_edit(ui, &mut ed.description, theme::font(14.0), true, "description", |t| {
+            bidi::text_edit(ui, &mut ed.description, theme::font(14.0), true, "description", |t| {
                 t.hint_text("Add description").desired_rows(5).desired_width(f32::INFINITY)
             });
         });
@@ -938,7 +963,63 @@ impl App {
         self.attachments_ui(ui, ed);
     }
 
+    /// Its color, or its calendar's.
+    pub fn color_combo(&self, ui: &mut egui::Ui, ed: &mut Editor) {
+        let cal_color = self.cal(&ed.cal_id).map_or(self.pal.accent, |c| rgb(c.color));
+        let labels = self.settings.labels.clone();
+        let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 7.0, ed.color_id.as_deref().and_then(event_color).unwrap_or(cal_color));
+        let name = ed
+            .color_id
+            .as_deref()
+            .and_then(|id| labels.iter().find(|l| l.color == id).map(|l| l.name.as_str()).or_else(|| EVENT_COLORS.iter().find(|c| c.0 == id).map(|c| c.1)))
+            .unwrap_or("Calendar color");
+        ComboBox::from_id_salt("color").selected_text(bidi::one_line(ui, name, 180.0)).width(140.0).show_ui(ui, |ui| {
+            let mut pick = |ui: &mut egui::Ui, id: Option<String>, label: &str, col: Color32| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 6.0, col);
+                    ui.selectable_value(&mut ed.color_id, id, bidi::one_line(ui, label, 260.0));
+                });
+            };
+            pick(ui, None, "Calendar color", cal_color);
+            for l in &labels {
+                pick(ui, Some(l.color.clone()), &l.name, event_color(&l.color).unwrap_or(cal_color));
+            }
+            if !labels.is_empty() {
+                ui.separator();
+            }
+            for (id, label, c) in EVENT_COLORS {
+                pick(ui, Some(id.to_string()), label, rgb(c));
+            }
+        });
+    }
+
+    /// What else is on while it is: "At the same time: Lunch (12:00 – 13:00)".
+    fn same_time(&self, ed: &Editor) -> Option<String> {
+        if ed.all_day || ed.transparent || ed.length() <= 0 || ed.length() > 1440 {
+            return None;
+        }
+        let (s, e) = Self::editor_times(ed);
+        let own = |x: &Event| ed.key.as_ref() == Some(&x.key());
+        let busy = |x: &Event| !x.all_day && !x.transparent && !x.declined() && x.cal_id != crate::tasks::TASKS_CAL;
+        let list: Vec<Event> = self.events_between(ed.sd, ed.ed).into_iter().filter(|x| busy(x) && !own(x) && x.start < e && x.end > s).collect();
+        let first = list.first()?;
+        let more = if list.len() > 1 { format!(" and {} more", list.len() - 1) } else { String::new() };
+        // (a title in the other direction keeps to itself)
+        Some(format!("At the same time: {} ({}){more}", bidi::isolate(&first.title_or_default()), fmt_time_range(&first.start, &first.end, self.settings.use_24h)))
+    }
+
     pub fn repeat_combo(&self, ui: &mut egui::Ui, ed: &mut Editor) {
+        if ed.rule_loading.is_some() {
+            ui.add(egui::Spinner::new().size(14.0));
+            ui.label(RichText::new("Loading repeat…").color(self.pal.dim));
+            return;
+        }
+        if ed.rule_unknown {
+            ui.label(RichText::new(format!("{}  Repeats", icon::REPEAT)).color(self.pal.dim)).on_hover_text("How it repeats can't be shown or changed here.");
+            return;
+        }
         let presets = recur::presets(ed.sd);
         let label = match &ed.rule {
             None => "Does not repeat".to_string(),
@@ -979,7 +1060,7 @@ impl App {
                 let Some(r) = ed.rule.as_mut() else { return };
                 ui.horizontal(|ui| {
                     ui.label("Repeat every");
-                    ui.add(egui::DragValue::new(&mut r.interval).range(1..=99).speed(0.1));
+                    count_edit(ui, pal, "interval", &mut r.interval, 99);
                     let plural = r.interval != 1;
                     let name = |f: Freq| {
                         let s = match f {
@@ -1033,10 +1114,13 @@ impl App {
                 }
                 if r.freq == Freq::Monthly {
                     let mut opts = vec![(format!("Monthly on day {}", sd.day()), None, Some(sd.day() as i32))];
-                    let n = recur::nth_in_month(sd).min(4);
-                    let wd = sd.weekday();
-                    let ord = ["", "first", "second", "third", "fourth"][n as usize];
-                    opts.push((format!("Monthly on the {ord} {}", recur::wd_name(wd)), Some((n, wd)), None));
+                    if (sd + Duration::days(1)).day() == 1 {
+                        opts.push(("Monthly on the last day".into(), None, Some(-1)));
+                    }
+                    let (n, wd) = (recur::nth_in_month(sd), sd.weekday());
+                    if let Some(ord) = ["first", "second", "third", "fourth"].get(n as usize - 1) {
+                        opts.push((format!("Monthly on the {ord} {}", recur::wd_name(wd)), Some((n, wd)), None));
+                    }
                     if recur::is_last_in_month(sd) {
                         opts.push((format!("Monthly on the last {}", recur::wd_name(wd)), Some((-1, wd)), None));
                     }
@@ -1083,8 +1167,8 @@ impl App {
                         r.end = End::Count(13);
                     }
                     if let End::Count(n) = &mut r.end {
-                        ui.add(egui::DragValue::new(n).range(1..=730).speed(0.2));
-                        ui.label("occurrences");
+                        count_edit(ui, pal, "count", n, 730);
+                        ui.label(if *n == 1 { "time" } else { "times" });
                     }
                 });
             });
@@ -1097,7 +1181,7 @@ impl App {
         if ed.picker == 3 {
             if let Some(End::Until(d)) = ed.rule.as_ref().map(|r| r.end.clone()) {
                 ui.horizontal(|ui| {
-                    ui.add_space(30.0);
+                    ui.add_space(32.0);
                     ui.vertical(|ui| {
                         ui.set_width(220.0);
                         if let Some(nd) = views::mini_month(ui, "until", &mut ed.picker_month, d, self.today, monday, pal, None, true, None) {
@@ -1116,35 +1200,47 @@ impl App {
         let pal = self.pal;
         ui.label(RichText::new("Guests").font(bold(14.0)));
         ui.add_space(4.0);
-        let mut add = false;
-        ui.horizontal(|ui| {
-            let r = ui.add(TextEdit::singleline(&mut ed.guest_input).hint_text("Add guests (email)").desired_width(ui.available_width() - 50.0));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                add = true;
-                r.request_focus();
-            }
-            if ui.button("Add").clicked() {
-                add = true;
-            }
-        });
-        if add {
-            for part in ed.guest_input.split([',', ';', ' ']) {
-                let email = part.trim().trim_matches(['<', '>']);
-                if email.contains('@') && !ed.guests.iter().any(|g| g.email.eq_ignore_ascii_case(email)) {
-                    ed.guests.push(Attendee { email: email.to_string(), status: "needsAction".into(), ..Default::default() });
+        let may_add = !ed.guest_only() || ed.guests_can_invite;
+        if may_add {
+            let mut add = false;
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 54.0;
+                let r = bidi::text_edit(ui, &mut ed.guest_input, theme::font(14.0), false, "guests", |t| t.hint_text("Add guests (email)").desired_width(w));
+                if r.changed() {
+                    ed.guest_error = None;
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    add = true;
+                    r.request_focus();
+                }
+                add |= ui.button("Add").clicked();
+            });
+            let found = self.known_guests(ed);
+            for (i, (mail, name)) in found.iter().enumerate() {
+                let text = if name.is_empty() { mail.clone() } else { format!("{}  ·  {mail}", bidi::isolate(name)) };
+                // (Enter takes the first one if what's typed isn't an address itself)
+                let enter = add && i == 0 && !is_email(ed.guest_input.trim());
+                let b = Button::new(bidi::one_line(ui, &text, ui.available_width() - 12.0)).frame(false);
+                if ui.add(b).on_hover_text(mail).clicked() || enter {
+                    ed.guest_input = mail.clone();
+                    add = true;
                 }
             }
-            ed.guest_input.clear();
+            if add {
+                ed.add_guests();
+            }
+            if let Some(e) = &ed.guest_error {
+                ui.label(RichText::new(e).size(12.0).color(pal.danger));
+            }
         }
         ui.add_space(4.0);
         if ed.guests.is_empty() {
             ui.label(RichText::new("No guests").color(pal.dim).size(12.5));
         } else {
-            let yes = ed.guests.iter().filter(|g| g.status == "accepted").count();
-            let awaiting = ed.guests.iter().filter(|g| g.status == "needsAction").count();
-            ui.label(RichText::new(format!("{} guests · {yes} yes · {awaiting} awaiting", ed.guests.len())).size(12.0).color(pal.dim));
+            ui.label(RichText::new(guest_summary(&ed.guests)).size(12.0).color(pal.dim));
         }
         let mut remove = None;
+        let may_change = !ed.guest_only();
         for (i, g) in ed.guests.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 let (mark, c) = match g.status.as_str() {
@@ -1154,21 +1250,24 @@ impl App {
                     _ => ("", pal.dim),
                 };
                 ui.add_sized([14.0, 18.0], egui::Label::new(RichText::new(mark).size(10.0).color(c)));
-                let mut name = g.name.clone().unwrap_or_else(|| g.email.clone());
+                let mut name = bidi::isolate(g.name.as_ref().unwrap_or(&g.email));
                 if g.organizer {
                     name.push_str(" · Organizer");
                 }
                 if g.optional {
                     name.push_str(" · Optional");
                 }
-                ui.add(egui::Label::new(RichText::new(name).size(13.0)).truncate()).on_hover_text(&g.email);
+                bidi::label(ui, &name, theme::font(13.0), pal.text, ui.available_width() - 56.0, 1).on_hover_text(&g.email);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !g.organizer && ui.small_button(icon::CLOSE).on_hover_text("Remove").clicked() {
+                    if !may_change && !(g.status == "needsAction" && !g.is_self && ed.orig.as_ref().is_some_and(|o| !o.attendees.contains(g))) {
+                        return;
+                    }
+                    if !g.organizer && crate::app::small_icon(ui, icon::CLOSE, "Remove").clicked() {
                         remove = Some(i);
                     }
                     if !g.organizer && !g.is_self {
                         let tip = if g.optional { "Mark as required" } else { "Mark as optional" };
-                        if ui.small_button(icon::PEOPLE).on_hover_text(tip).clicked() {
+                        if crate::app::small_icon(ui, icon::PEOPLE, tip).clicked() {
                             g.optional = !g.optional;
                         }
                     }
@@ -1178,7 +1277,7 @@ impl App {
         if let Some(i) = remove {
             ed.guests.remove(i);
         }
-        if ed.guests.is_empty() {
+        if ed.guests.is_empty() || !may_change {
             return; // nothing to set permissions for
         }
         ui.add_space(10.0);
@@ -1187,59 +1286,93 @@ impl App {
         crate::theme::check(ui, &mut ed.guests_can_invite, "Invite others");
         crate::theme::check(ui, &mut ed.guests_can_see, "See guest list");
     }
+
+    /// People from your other events who match what's typed.
+    fn known_guests(&self, ed: &mut Editor) -> Vec<(String, String)> {
+        let typed = ed.guest_input.rsplit([',', ';']).next().unwrap_or_default().trim().to_lowercase();
+        if typed.is_empty() {
+            return vec![];
+        }
+        let known = ed.contacts.get_or_insert_with(|| {
+            let mut seen: HashMap<String, (usize, String, String)> = HashMap::new();
+            for a in self.buckets.values().flatten().flat_map(|e| &e.attendees).filter(|a| !a.is_self && is_email(&a.email) && !a.email.ends_with("calendar.google.com")) {
+                let c = seen.entry(a.email.to_lowercase()).or_insert_with(|| (0, a.email.clone(), String::new()));
+                c.0 += 1;
+                if let Some(n) = a.name.as_ref().filter(|_| c.2.is_empty()) {
+                    c.2 = n.clone();
+                }
+            }
+            let mut v: Vec<_> = seen.into_values().collect();
+            v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            v.into_iter().map(|c| (c.1, c.2)).collect()
+        });
+        let fits = |c: &&(String, String)| {
+            let (mail, name) = (c.0.to_lowercase(), c.1.to_lowercase());
+            (mail.starts_with(&typed) || name.split_whitespace().any(|w| w.starts_with(&typed)) || name.starts_with(&typed)) && mail != typed && !ed.guests.iter().any(|g| g.email.eq_ignore_ascii_case(&mail))
+        };
+        known.iter().filter(fits).take(5).cloned().collect()
+    }
+}
+
+/// "3 guests · 1 yes · 1 maybe · 1 awaiting"
+pub fn guest_summary(guests: &[Attendee]) -> String {
+    let n = guests.len();
+    let mut out = vec![if n == 1 { "1 guest".to_string() } else { format!("{n} guests") }];
+    for (status, word) in [("accepted", "yes"), ("declined", "no"), ("tentative", "maybe"), ("needsAction", "awaiting")] {
+        let n = guests.iter().filter(|g| g.status == status).count();
+        if n > 0 {
+            out.push(format!("{n} {word}"));
+        }
+    }
+    out.join(" · ")
+}
+
+/// "−  2  +"
+fn count_edit(ui: &mut egui::Ui, pal: theme::Pal, salt: &str, n: &mut u32, most: i64) {
+    let mut v = *n as i64;
+    let s = Steps { range: 1..=most, step: |_| 1, show: |v| v.to_string(), read: &|t| t.trim().parse().ok(), speed: 0.1, width: 34.0, tip: "" };
+    if stepper(ui, pal, salt, &mut v, s) {
+        *n = v as u32;
+    }
 }
 
 /// Reads the repeat rule of a series master into the editor.
-pub fn fill_rule(ed: &mut Editor, master: &Value) {
-    let lines = master_lines(master);
-    let rule = lines.iter().find(|l| l.starts_with("RRULE:")).and_then(|l| Rule::parse(l));
-    ed.other_rec = lines.into_iter().filter(|l| !l.starts_with("RRULE:")).collect();
-    ed.custom = rule.as_ref().is_some_and(|r| !recur::presets(ed.sd).contains(r));
-    ed.orig_rule = rule.clone();
-    ed.rule = rule;
-    ed.rule_loading = false;
+fn fill_rule(ed: &mut Editor, master: &Value) {
+    let rule = edits::rule_here(master);
+    ed.other_rec = master_lines(master).into_iter().filter(|l| !l.starts_with("RRULE:")).collect();
+    ed.rule_unknown = rule.is_none() && !master_lines(master).is_empty();
+    ed.orig_rule = rule;
+    ed.rule = ed.usual_rule();
+    ed.custom = ed.is_custom();
 }
 
 /// The repeat of a series, for a task made from it (starting at the converted occurrence).
 /// A "N times" end counts from the series' first date, so it becomes the series' last date.
 pub fn task_rule(master: &Value) -> Option<Rule> {
-    let mut r = master_lines(master).iter().find(|l| l.starts_with("RRULE:")).and_then(|l| Rule::parse(l))?;
-    let first = master["start"]["date"].as_str().or_else(|| master["start"]["dateTime"].as_str()).and_then(|s| NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok());
-    if let (End::Count(_), Some(first)) = (&r.end, first) {
-        if let Some(last) = r.occurrences(first, first, first + Duration::days(366 * 30)).last().copied() {
-            r.end = End::Until(last);
-        }
+    let mut r = edits::rule_here(master)?;
+    let first = api::parse_time_value(&master["start"]).map(|s| s.0.date_naive());
+    if let (End::Count(n), Some(first)) = (&r.end, first) {
+        let years = 2 * *n as i64 * r.interval.max(1) as i64;
+        let last = r.occurrences(first, first, first + Duration::days(366 * years.min(100))).last().copied();
+        r.end = last.map_or(End::Never, End::Until);
     }
     Some(r)
 }
 
 /// The days a series skips (`EXDATE` lines), as local dates.
 pub fn skipped_days(master: &Value) -> Vec<NaiveDate> {
-    let mut out = vec![];
-    for l in master_lines(master).iter().filter(|l| l.starts_with("EXDATE")) {
-        let Some((_, vals)) = l.split_once(':') else { continue };
-        for v in vals.split(',') {
-            let v = v.trim();
-            let d = if let Some(utc) = v.strip_suffix('Z') {
-                chrono::NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%S").ok().map(|t| Utc.from_utc_datetime(&t).with_timezone(&Local).date_naive())
-            } else {
-                v.get(..8).and_then(|s| NaiveDate::parse_from_str(s, "%Y%m%d").ok())
-            };
-            out.extend(d);
-        }
-    }
+    let mut out: Vec<NaiveDate> = master_lines(master).iter().filter(|l| l.starts_with("EXDATE")).flat_map(|l| recur::dates_of(l, &recur::Place::Here)).collect();
     out.sort();
     out.dedup();
     out
 }
 
-pub fn fill_rule_for_task(ed: &mut Editor, master: &Value) {
+fn fill_rule_for_task(ed: &mut Editor, master: &Value) {
     ed.task_skip = skipped_days(master);
     ed.rule = task_rule(master);
     ed.orig_rule = None;
     ed.other_rec.clear();
-    ed.custom = ed.rule.as_ref().is_some_and(|r| !recur::presets(ed.sd).contains(r));
-    ed.rule_loading = false;
+    ed.custom = ed.is_custom();
 }
 
 pub fn strip_nulls(mut v: Value) -> Value {

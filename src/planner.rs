@@ -5,6 +5,7 @@
 //! The UI is in `planui.rs`; this file is the pure scheduler plus its saved settings.
 
 use crate::config;
+use crate::remind::Notify;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -90,33 +91,6 @@ impl When {
             When::Morning => (0, 720),
             When::Afternoon => (720, 1020),
             When::Evening => (1020, 2880),
-        }
-    }
-}
-
-/// Notifications for the planned sessions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Remind {
-    /// When each session starts.
-    #[default]
-    Start,
-    /// The calendar's default reminders.
-    Default,
-    None,
-}
-
-impl Remind {
-    pub const ALL: [(Remind, &'static str); 3] = [(Remind::Start, "When each starts"), (Remind::Default, "Calendar default"), (Remind::None, "No notifications")];
-    pub fn label(self) -> &'static str {
-        Self::ALL.iter().find(|m| m.0 == self).map(|m| m.1).unwrap_or("")
-    }
-    /// The event's `reminders` JSON.
-    pub fn json(self) -> serde_json::Value {
-        match self {
-            Remind::Start => serde_json::json!({ "useDefault": false, "overrides": [{ "method": "popup", "minutes": 0 }] }),
-            Remind::Default => serde_json::json!({ "useDefault": true }),
-            Remind::None => serde_json::json!({ "useDefault": false, "overrides": [] }),
         }
     }
 }
@@ -231,7 +205,13 @@ pub struct PlanSettings {
     pub replace: bool,
     /// Calendar to add to (None = primary).
     pub calendar: Option<String>,
-    pub remind: Remind,
+    /// Which notifications the sessions get.
+    pub notify: Notify,
+    /// The ones that the last added plan has.
+    pub notified: Option<Notify>,
+    /// From before they could be mixed ("start", "default" or "none"); only read, to convert it.
+    #[serde(skip_serializing)]
+    pub(crate) remind: Option<String>,
     /// Vary how long each activity runs and the order (off: exactly the hours given).
     pub vary: bool,
     /// The limit per day for which the "it doesn't all fit" note was closed.
@@ -258,7 +238,9 @@ impl Default for PlanSettings {
             tasks: true,
             replace: true,
             calendar: None,
-            remind: Remind::Start,
+            notify: Notify { start: true, ..Default::default() },
+            notified: None,
+            remind: None,
             vary: true,
             limit_ok: 0,
             hint_done: false,
@@ -280,7 +262,7 @@ impl PlanSettings {
         config::data_dir().join("planner.json")
     }
     pub fn load() -> Self {
-        let mut s: Self = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut s: Self = crate::config::read_settings(&Self::path());
         s.upgrade();
         s
     }
@@ -311,6 +293,9 @@ impl PlanSettings {
         }
         if self.weekdays & ALL_WEEK == 0 {
             self.weekdays = ALL_WEEK;
+        }
+        if let Some(r) = self.remind.take() {
+            self.notify = Notify { default: r == "default", start: r == "start", ..Default::default() };
         }
         self.days = self.days.clamp(1, MAX_DAYS);
         self.number();
@@ -1513,8 +1498,26 @@ mod tests {
         assert_eq!((s.acts[1].often, s.acts[1].when, s.acts[1].choices().len()), (Often::Most, When::Evening, 2));
         assert!(s.acts[0].id != s.acts[1].id && s.acts.iter().all(|a| a.id > 0));
         (s.acts[0].when, s.acts[0].at, s.acts[0].often, s.acts[0].weekdays, s.acts[0].whole, s.acts[1].off, s.weekdays) = (When::At, 485, Often::Days, 5, true, true, 62);
+        s.notify = Notify { default: true, end: true, more: vec![crate::model::Reminder { method: "popup".into(), minutes: 60 }], ..Default::default() };
         let mut again: PlanSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         again.upgrade();
         assert_eq!(s, again);
+    }
+
+    /// Up to 0.2.7 it was one of three kinds of notifications.
+    #[test]
+    fn old_notifications_convert() {
+        let load = |json: &str| {
+            let mut s: PlanSettings = serde_json::from_str(json).unwrap();
+            s.upgrade();
+            assert!(!serde_json::to_string(&s).unwrap().contains("\"remind\""));
+            s.notify
+        };
+        let start = Notify { start: true, ..Default::default() };
+        assert_eq!(load(r#"{"remind":"start"}"#), start);
+        assert_eq!(load(r#"{"remind":"default"}"#), Notify { default: true, ..Default::default() });
+        assert_eq!(load(r#"{"remind":"none"}"#), Notify::default());
+        // the first time
+        assert_eq!(load("{}"), start);
     }
 }

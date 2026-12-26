@@ -8,7 +8,8 @@ use crate::bidi;
 use crate::editor::just_opened;
 use crate::model::*;
 use crate::plangrid::{self, Drag, Slot};
-use crate::planner::{self, Activity, Input, Often, Plan, PlanSettings, Remind, Session, When, Why, fmt_h};
+use crate::planner::{self, Activity, Input, Often, Plan, PlanSettings, Session, When, Why, fmt_h};
+use crate::remind;
 use crate::tasks::TASKS_CAL;
 use crate::theme::{self, Pal, bold, font, icon};
 use crate::views;
@@ -22,18 +23,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::RangeInclusive;
 
-#[cfg(test)]
-thread_local! {
-    /// What time it is, for tests.
-    pub static NOW: std::cell::Cell<Option<NaiveDateTime>> = const { std::cell::Cell::new(None) };
-}
-
 pub fn now() -> NaiveDateTime {
-    #[cfg(test)]
-    if let Some(t) = NOW.get() {
-        return t;
-    }
-    Local::now().naive_local()
+    right_now().naive_local()
 }
 
 pub fn midnight(d: NaiveDate) -> NaiveDateTime {
@@ -116,8 +107,6 @@ pub struct PlanUi {
     pub old: Vec<Event>,
     /// What `busy` and `old` were made from.
     stamp: u64,
-    /// The kind of notifications the events planned before have (as far as we know).
-    pub remind: Remind,
     undo: Vec<Snap>,
     redo: Vec<Snap>,
     /// The latest change to the settings and when it was, so a run of them is one undo step.
@@ -186,7 +175,8 @@ pub enum Do {
 }
 
 impl PlanUi {
-    pub fn new(cfg: PlanSettings, from: NaiveDate) -> Self {
+    pub fn new(mut cfg: PlanSettings, from: NaiveDate) -> Self {
+        cfg.notified.get_or_insert_with(|| cfg.notify.clone());
         Self {
             from,
             plan: Plan::default(),
@@ -199,7 +189,6 @@ impl PlanUi {
             busy: vec![],
             old: vec![],
             stamp: 0,
-            remind: cfg.remind,
             undo: vec![],
             redo: vec![],
             last_change: None,
@@ -358,9 +347,9 @@ impl PlanUi {
     }
 
     fn restore(&mut self, s: Snap) {
-        // (where it goes, and the notes that were closed, aren't part of the plan)
-        let (ok, hint, seed) = (self.cfg.limit_ok, self.cfg.hint_done, self.cfg.seed);
-        self.cfg = PlanSettings { limit_ok: ok, hint_done: hint, seed, ..s.cfg };
+        // (what's in the calendar, and the notes that were closed, aren't part of the plan)
+        let (ok, hint, seed, notified) = (self.cfg.limit_ok, self.cfg.hint_done, self.cfg.seed, self.cfg.notified.take());
+        self.cfg = PlanSettings { limit_ok: ok, hint_done: hint, seed, notified, ..s.cfg };
         (self.from, self.seed, self.seeds, self.most, self.plan) = (s.from, s.seed, s.seeds, s.most, s.plan);
         (self.loaded, self.edited, self.cleared) = (s.loaded, s.edited, s.cleared);
         self.last_change = None;
@@ -412,7 +401,7 @@ impl PlanUi {
         self.cfg.number();
         let dates = from != self.from || (old.days, old.weekdays) != (self.cfg.days, self.cfg.weekdays);
         // where it goes and how it reminds doesn't change the plan
-        if !dates && (PlanSettings { calendar: self.cfg.calendar.clone(), remind: self.cfg.remind, ..old }) == self.cfg {
+        if !dates && (PlanSettings { calendar: self.cfg.calendar.clone(), notify: self.cfg.notify.clone(), ..old }) == self.cfg {
             return;
         }
         (self.slot, self.menu) = (None, None);
@@ -425,11 +414,16 @@ impl PlanUi {
         self.replan();
     }
 
+    /// Someone has worked on this plan, and it isn't in the calendar.
+    pub fn by_hand(&self) -> bool {
+        self.edited && !self.plan.sessions.is_empty()
+    }
+
     /// The plan went into the calendar.
     pub fn added(&mut self) {
         self.before = Some(Box::new(self.snap()));
         self.cfg.seed = self.seed;
-        self.remind = self.cfg.remind;
+        self.cfg.notified = Some(self.cfg.notify.clone());
         self.plan.sessions.iter_mut().for_each(|s| s.keep = false);
         self.most.clear();
         self.seeds.clear();
@@ -440,9 +434,12 @@ impl PlanUi {
 
     /// … but that failed or was undone: here it is again (unless there's a newer one).
     pub fn not_added(&mut self) {
-        if let Some(s) = self.before.take().filter(|_| self.loaded && !self.edited && self.undo.is_empty()) {
+        let Some(s) = self.before.take() else { return };
+        self.cfg.notified.clone_from(&s.cfg.notified);
+        if self.loaded && !self.edited && self.undo.is_empty() {
             self.restore(*s);
         }
+        self.cfg.save();
     }
 
     // ------------------------------------------------------------------ changes by hand
@@ -769,7 +766,7 @@ fn what_changed(a: &PlanSettings, b: &PlanSettings, date: bool) -> Vec<(u32, u8)
         a.tasks != b.tasks,
         a.replace != b.replace,
         a.calendar != b.calendar,
-        a.remind != b.remind,
+        a.notify != b.notify,
         a.vary != b.vary,
         a.acts.len() != b.acts.len(),
     ];
@@ -856,7 +853,7 @@ pub fn cancel_typing(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(Id::unique("typing_cancelled"), nr));
 }
 
-fn typing_cancelled(ctx: &egui::Context) -> bool {
+pub(crate) fn typing_cancelled(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp(Id::unique("typing_cancelled"))) == Some(ctx.cumulative_pass_nr())
 }
 
@@ -1188,7 +1185,7 @@ fn card(ui: &mut Ui, p: &mut PlanUi, i: usize, l: &Look) -> Option<CardDo> {
         ui.painter().rect_stroke(on, 6, Stroke::new(2.0, if on_resp.hovered() { color } else { theme::mix(color, pal.bg, 0.4) }), StrokeKind::Inside);
     } else {
         ui.painter().rect_filled(on, 6, color);
-        ui.painter().text(on.center(), Align2::CENTER_CENTER, icon::CHECK, font(11.0), theme::on_color(color));
+        theme::icon_in(ui.painter(), on.center(), icon::CHECK, 11.0, theme::on_color(color));
     }
     if on_resp.on_hover_text(if a.off { "Left out. Click to plan it again" } else { "Click to leave it out for now" }).on_hover_cursor(CursorIcon::PointingHand).clicked() {
         a.off ^= true;
@@ -1247,7 +1244,7 @@ fn card(ui: &mut Ui, p: &mut PlanUi, i: usize, l: &Look) -> Option<CardDo> {
     ui.spacing_mut().item_spacing.y = 0.0;
     let body = state.show_body_unindented(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
-        Frame::new().inner_margin(Margin { left: 14, right: 12, top: 2, bottom: 10 }).show(ui, |ui| out = card_body(ui, a, l, i))
+        Frame::new().inner_margin(Margin { left: 14, right: 12, top: 2, bottom: 10 }).show(ui, |ui| ui.push_id(id, |ui| out = card_body(ui, a, l, i)))
     });
     ui.spacing_mut().item_spacing.y = 6.0;
     let all = body.map_or(r, |b| r.union(Rect::from_min_max(pos2(r.left(), b.response.rect.top()), pos2(r.right(), b.response.rect.bottom()))));
@@ -1274,7 +1271,7 @@ fn card_body(ui: &mut Ui, a: &mut Activity, l: &Look, i: usize) -> Option<CardDo
             let (r, resp) = ui.allocate_exact_size(vec2(23.0, 24.0), Sense::click());
             ui.painter().circle_filled(r.center(), 9.5, rgb(c));
             if a.color == id {
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::CHECK, font(10.0), theme::on_color(rgb(c)));
+                theme::icon_in(ui.painter(), r.center(), icon::CHECK, 10.0, theme::on_color(rgb(c)));
             } else if resp.hovered() {
                 ui.painter().circle_stroke(r.center(), 11.5, Stroke::new(1.5, pal.text));
             }
@@ -1351,7 +1348,7 @@ fn card_body(ui: &mut Ui, a: &mut Activity, l: &Look, i: usize) -> Option<CardDo
     out
 }
 
-fn more_ui(ui: &mut Ui, p: &mut PlanUi, l: &Look) {
+fn more_ui(ui: &mut Ui, p: &mut PlanUi, l: &Look, nl: &remind::Look) {
     let pal = l.pal;
     let mut state = CollapsingState::load_with_default_open(ui.ctx(), Id::unique("plan_more"), false);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
@@ -1389,17 +1386,15 @@ fn more_ui(ui: &mut Ui, p: &mut PlanUi, l: &Look) {
         theme::check(ui, &mut c.avoid, "Plan around my events");
         ui.add_enabled_ui(c.avoid, |ui| theme::check(ui, &mut c.tasks, "And tasks that have a time"));
         theme::check(ui, &mut c.replace, "Replace what I planned before").on_hover_text("Upcoming events this planner added on the same days are deleted when you add the new plan");
-        row(ui, pal, "Notify me", W, |ui| {
-            ComboBox::from_id_salt("plan_remind").selected_text(c.remind.label()).width(170.0).show_ui(ui, |ui| {
-                for (r, label) in Remind::ALL {
-                    ui.selectable_value(&mut c.remind, r, label);
-                }
-            });
+        ui.horizontal_top(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(W, 30.0), Sense::hover());
+            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "Notify me", font(13.0), pal.dim);
+            ui.vertical(|ui| remind::notify_ui(ui, &mut c.notify, nl));
         });
     });
 }
 
-fn left_ui(ui: &mut Ui, p: &mut PlanUi, l: &Look) {
+fn left_ui(ui: &mut Ui, p: &mut PlanUi, l: &Look, nl: &remind::Look) {
     ScrollArea::vertical().id_salt("plan_left").auto_shrink([false, false]).show(ui, |ui| {
         Frame::new().inner_margin(Margin { left: 10, right: 12, top: 0, bottom: 10 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1407,7 +1402,7 @@ fn left_ui(ui: &mut Ui, p: &mut PlanUi, l: &Look) {
             ui.add_space(8.0);
             what_ui(ui, p, l);
             ui.add_space(4.0);
-            more_ui(ui, p, l);
+            more_ui(ui, p, l, nl);
         });
     });
 }
@@ -1727,7 +1722,8 @@ impl App {
         if !narrow || !p.show_days {
             let before = (p.cfg.clone(), p.from);
             let mut c = ui.new_child(UiBuilder::new().id_salt("plan_left").max_rect(Rect::from_min_max(body.min, pos2(split, body.bottom()))).layout(Layout::top_down(Align::Min)));
-            left_ui(&mut c, &mut p, &l);
+            let target = self.plan_target(&p).unwrap_or_default();
+            left_ui(&mut c, &mut p, &l, &self.notify_look(&target, false, true));
             if p.cfg != before.0 || p.from != before.1 {
                 p.changed(before.0, before.1, &ctx);
                 ctx.request_repaint(); // (the calendar may have to be read again)
@@ -1776,7 +1772,7 @@ impl App {
         ui.painter().rect(r, 8, if b.hovered() { pal.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0, pal.line), StrokeKind::Inside);
         ui.painter().circle_filled(pos2(r.left() + 16.0, r.center().y), 5.5, cal.map_or(pal.dim, |c| rgb(c.color)));
         ui.painter().galley(pos2(bidi::left_x(&g, r.left() + 29.0), r.center().y - g.size().y / 2.0), g, pal.text);
-        ui.painter().text(pos2(r.right() - 15.0, r.center().y), Align2::CENTER_CENTER, icon::DOWN, font(9.0), pal.dim);
+        theme::icon_in(ui.painter(), pos2(r.right() - 15.0, r.center().y), icon::DOWN, 9.0, pal.dim);
         let b = b.on_hover_cursor(CursorIcon::PointingHand);
         let mut pick = None;
         Popup::menu(&b).show(|ui| {

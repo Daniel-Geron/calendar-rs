@@ -2,12 +2,13 @@
 //! screen changes right away; Google gets the changes in the background, a few at a time. If
 //! that fails, everything is put back the way it was.
 
-use crate::api::{Api, time_json};
+use crate::api::{Api, NO_CONNECTION, is_busy, reminders_json, status_of, time_json};
 use crate::app::{App, Msg, Undo};
 use crate::auth;
 use crate::model::*;
-use crate::planner::{self, Remind, Session};
+use crate::planner::Session;
 use crate::planui::{PlanUi, to_local};
+use crate::remind::{Notify, private_props};
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -26,15 +27,20 @@ trait Store: Sync {
     fn remove(&self, cal: &str, id: &str) -> Result<(), String>;
     fn bring_back(&self, ev: &Event) -> Result<(), String>;
     fn pause(&self, seconds: f32) {
-        std::thread::sleep(Duration::from_secs_f32(seconds));
+        pause(seconds);
     }
+}
+
+/// Waits (in tests not that long).
+pub fn pause(seconds: f32) {
+    std::thread::sleep(Duration::from_secs_f32(if cfg!(test) { seconds / 100.0 } else { seconds }));
 }
 
 impl Store for Api {
     fn add(&self, cal: &str, body: &Value) -> Result<(), String> {
         match self.insert(cal, body) {
             // it arrived the first time (events get their id here, so none is added twice)
-            Err(e) if e.contains(" 409:") => Ok(()),
+            Err(e) if status_of(&e) == 409 => Ok(()),
             r => r.map(|_| ()),
         }
     }
@@ -46,26 +52,24 @@ impl Store for Api {
     }
 }
 
-/// How often it's worth trying again after this error: Google limits how much can be changed at
-/// once, and connections hiccup.
+/// How often it's worth trying again after this error (more often than `Api` did already): Google
+/// limits how much can be changed at once, and connections hiccup.
 fn retries(e: &str) -> usize {
-    let lower = e.to_lowercase();
-    let status = lower.strip_prefix("google calendar error ").and_then(|s| s.get(..3)).unwrap_or("");
-    match status {
-        "429" => 7,
-        "403" if lower.contains("rate limit") || lower.contains("quota exceeded") || lower.contains("usage limits exceeded") => 7,
-        s if s.starts_with('5') => 4,
-        _ if e.starts_with("Network error") => 2,
+    match status_of(e) {
+        s @ (403 | 429) if is_busy(s, e) => 5,
+        s if is_busy(s, e) => 1,
+        _ if e.starts_with(NO_CONNECTION) => 2,
         _ => 0,
     }
 }
 
-fn patiently(s: &impl Store, f: impl Fn() -> Result<(), String>) -> Result<(), String> {
+/// Does `f`, again if that may help. `pause` waits a number of seconds.
+pub fn retrying<T>(pause: &dyn Fn(f32), f: impl Fn() -> Result<T, String>) -> Result<T, String> {
     let mut n = 0;
     loop {
         match f() {
             Err(e) if n < retries(&e) => {
-                s.pause((1u32 << n).min(32) as f32);
+                pause((1u32 << n).min(32) as f32);
                 n += 1;
             }
             r => return r,
@@ -73,9 +77,13 @@ fn patiently(s: &impl Store, f: impl Fn() -> Result<(), String>) -> Result<(), S
     }
 }
 
+fn patiently(s: &impl Store, f: impl Fn() -> Result<(), String>) -> Result<(), String> {
+    retrying(&|seconds| s.pause(seconds), f)
+}
+
 /// Does `f` for everything in `list`, four at a time, until one fails. Returns what was started
 /// (it may have arrived even if it failed), and the first error.
-fn each<T: Sync>(list: &[T], f: impl Fn(&T) -> Result<(), String> + Sync) -> (Vec<usize>, Option<String>) {
+pub fn each<T: Sync>(list: &[T], f: impl Fn(&T) -> Result<(), String> + Sync) -> (Vec<usize>, Option<String>) {
     let (next, stop, error) = (AtomicUsize::new(0), AtomicBool::new(false), Mutex::new(None));
     std::thread::scope(|scope| {
         for _ in 0..list.len().min(4) {
@@ -144,14 +152,12 @@ fn answer(f: impl FnOnce() -> Result<(), Failed>) -> Result<(), Failed> {
 }
 
 fn new_id() -> String {
-    let mut b = [0u8; 16];
-    let _ = getrandom::fill(&mut b);
-    // (Google allows 0-9 and a-v)
-    format!("plan{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+    format!("plan{}", crate::edits::new_id())
 }
 
-/// The event for a session.
-fn event_of(s: &Session, cal: &str, remind: Remind) -> Event {
+/// The event for a session. `defaults` are the calendar's notifications.
+fn event_of(s: &Session, cal: &str, notify: &Notify, defaults: &[Reminder]) -> Event {
+    let (use_default_reminders, reminders) = notify.reminders(defaults, false);
     Event {
         id: new_id(),
         cal_id: cal.into(),
@@ -160,8 +166,9 @@ fn event_of(s: &Session, cal: &str, remind: Remind) -> Event {
         color_id: Some(s.color.clone()).filter(|c| event_color(c).is_some()),
         start: to_local(s.start),
         end: to_local(s.end),
-        use_default_reminders: remind == Remind::Default,
-        reminders: if remind == Remind::Start { vec![Reminder { method: "popup".into(), minutes: 0 }] } else { vec![] },
+        use_default_reminders,
+        reminders,
+        notify_end: notify.end,
         visibility: "default".into(),
         self_organizer: true,
         guests_can_invite: true,
@@ -171,15 +178,15 @@ fn event_of(s: &Session, cal: &str, remind: Remind) -> Event {
     }
 }
 
-fn body_of(e: &Event, remind: Remind) -> Value {
+fn body_of(e: &Event) -> Value {
     let mut b = json!({
         "id": e.id,
         "summary": e.title,
         "description": e.description,
         "start": time_json(false, &e.start),
         "end": time_json(false, &e.end),
-        "reminders": remind.json(),
-        "extendedProperties": { "private": { planner::TAG: "1" } },
+        "reminders": reminders_json(e.use_default_reminders, &e.reminders),
+        "extendedProperties": { "private": private_props(e) },
     });
     if let Some(c) = &e.color_id {
         b["colorId"] = json!(c);
@@ -195,8 +202,12 @@ impl PlanUi {
         for e in &self.old {
             old.entry(e.start.naive_local()).or_default().push(e);
         }
-        // another kind of notification means new events
-        let same = |s: &Session, e: &Event| self.cfg.remind == self.remind && e.end.naive_local() == s.end && e.title.trim() == s.title.trim() && e.color_id.as_deref().unwrap_or("") == s.color;
+        // other notifications mean new events
+        let notify = &self.cfg.notify;
+        let as_before = self.cfg.notified.as_ref().is_none_or(|n| n == notify);
+        let same = |s: &Session, e: &Event| {
+            as_before && e.notify_end == notify.end && e.end.naive_local() == s.end && e.title.trim() == s.title.trim() && e.color_id.as_deref().unwrap_or("") == s.color
+        };
         let add = self
             .plan
             .sessions
@@ -224,9 +235,8 @@ impl App {
     /// Puts the plan into the calendar.
     pub fn add_plan(&mut self, p: &mut PlanUi) {
         let Some(cal) = self.plan_target(p) else { return };
-        let remind = p.cfg.remind;
         let (add, remove) = p.changes();
-        let new: Vec<Event> = add.into_iter().map(|s| event_of(s, &cal, remind)).collect();
+        let new: Vec<Event> = add.into_iter().map(|s| event_of(s, &cal, &p.cfg.notify, self.default_reminders(&cal))).collect();
         let old: Vec<Event> = remove.into_iter().cloned().collect();
         if new.is_empty() && old.is_empty() {
             return;
@@ -237,7 +247,7 @@ impl App {
         if self.cal(&cal).is_some_and(|c| !self.cal_visible(c)) {
             // or it would look like nothing happened
             self.settings.cal_visible.insert(cal.clone(), true);
-            self.settings.save();
+            self.save_settings();
         }
         p.added();
         self.popup = None;
@@ -248,16 +258,16 @@ impl App {
             self.plan_saved(cal, ids, old);
             return;
         }
-        let bodies: Vec<Value> = new.iter().map(|e| body_of(e, remind)).collect();
+        let bodies: Vec<Value> = new.iter().map(body_of).collect();
         self.notify_busy(match (new.len(), old.len()) {
             (0, n) => format!("Removing {}…", events(n)),
             (n, 0) => format!("Adding {}…", events(n)),
             _ => "Updating your calendar…".into(),
         });
         self.plan_cal = Some(cal.clone());
-        self.spawn(move |api| {
+        self.change(vec![cal.clone()], move |api| {
             let result = answer(|| swap(api, &cal, &bodies, &old));
-            Msg::PlanAdded { cal, added: ids, removed: old, result }
+            Msg::PlanAdded { cal: cal.clone(), added: ids.clone(), removed: old.clone(), result }
         });
     }
 
@@ -271,7 +281,7 @@ impl App {
     }
 
     pub fn on_plan_added(&mut self, cal: String, added: Vec<String>, removed: Vec<Event>, r: Result<(), Failed>) {
-        self.plan_done(&cal);
+        self.plan_done();
         match r {
             Ok(()) => self.plan_saved(cal, added, removed),
             Err((e, clean)) => {
@@ -298,23 +308,22 @@ impl App {
             return;
         }
         self.plan_cal = Some(cal.clone());
-        self.spawn(move |api| {
+        self.change(vec![cal.clone()], move |api| {
             let result = answer(|| swap_back(api, &cal, &added, &removed));
-            Msg::PlanUndone { cal, result }
+            Msg::PlanUndone { result }
         });
     }
 
-    pub fn on_plan_undone(&mut self, cal: String, r: Result<(), Failed>) {
-        self.plan_done(&cal);
+    pub fn on_plan_undone(&mut self, r: Result<(), Failed>) {
+        self.plan_done();
         if let Err((e, _)) = r {
             self.plan_failed("Couldn't undo all of it", e, "Look for leftover events in your calendar.");
         }
     }
 
-    /// Google has (or hasn't) got it: show what's really there now.
-    fn plan_done(&mut self, cal: &str) {
+    /// Google has (or hasn't) got it. (What's really there now is read again anyway.)
+    fn plan_done(&mut self) {
         self.plan_cal = None;
-        self.loaded.retain(|(c, _)| c != cal);
         if self.settings.notifications && !self.demo {
             crate::notify::poke_agent();
         }
@@ -325,7 +334,7 @@ impl App {
         if e == auth::REAUTH {
             return self.save_failed(e); // signed out
         }
-        if e.starts_with("Network error") {
+        if e.starts_with(NO_CONNECTION) {
             self.offline = true;
             self.notify(format!("{what}: no internet connection. {end}"));
         } else {
@@ -406,7 +415,7 @@ mod tests {
         assert!(swap(&f, "c", &news(50), &[]).is_ok());
         assert_eq!(f.now().len(), 50);
         assert!(*f.waited.lock().unwrap() > 0.0);
-        assert_eq!(["Google Calendar error 429: Too many", "Google Calendar error 503: Backend Error", "Network error: dns", "Google Calendar error 403: Forbidden", "Google Calendar error 400: Bad Request"].map(retries), [7, 4, 2, 0, 0]);
+        assert_eq!(["Google Calendar error 429: Too many", "Google Calendar error 503: Backend Error", "Network error: dns", "Google Calendar error 403: Forbidden", "Google Calendar error 400: Bad Request"].map(retries), [5, 1, 2, 0, 0]);
     }
 
     #[test]

@@ -41,6 +41,15 @@ impl App {
             ui.label(RichText::new(t).font(bold(13.5)));
         };
 
+        heading(ui, "Every event");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            let st = &mut self.settings;
+            changed |= crate::theme::check(ui, &mut st.notify_every_start, "Notify me when it starts").changed();
+            changed |= crate::theme::check(ui, &mut st.notify_every_end, "Notify me when it ends").changed();
+        });
+        hint(ui, "On this PC, besides the notifications an event has itself. To choose them for one event, open it and look next to the bell.");
+
         heading(ui, "Style");
         ui.horizontal(|ui| {
             for (v, label) in [(NotifyStyle::Windows, "Windows notification"), (NotifyStyle::Popup, "Calendar popup")] {
@@ -113,7 +122,7 @@ impl App {
             if self.settings.notify_sound_kind == NotifySound::Custom {
                 ui.horizontal(|ui| {
                     let name = std::path::Path::new(&self.settings.notify_sound_file).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                    ui.label(RichText::new(name).color(pal.dim));
+                    crate::bidi::label(ui, &name, crate::theme::font(14.0), pal.dim, ui.available_width() - 130.0, 1);
                     if ui.button("Choose a file…").clicked() {
                         pick = true;
                     }
@@ -172,20 +181,16 @@ impl App {
         );
         ui.add_space(6.0);
         if ui.button("Show a test notification").clicked() {
-            self.settings.save();
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe).arg("--test-notification").spawn();
-            }
+            self.save_settings();
+            crate::outside::start_self(&["--test-notification"]);
         }
         changed
     }
 
     fn pick_sound_file(&mut self) {
-        let owner = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize;
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            if let Some(p) = crate::taskui::pick_file_with(owner, "Choose a reminder sound", "Sounds\0*.wav;*.mp3;*.wma;*.m4a\0All files\0*.*\0\0") {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        crate::files::ask("Choose a reminder sound", "Sounds\0*.wav;*.mp3;*.wma;*.m4a\0All files\0*.*\0\0", move |f| {
+            if let Some(p) = f {
                 let _ = tx.send(Msg::SoundPicked(p.to_string_lossy().into_owned()));
                 ctx.request_repaint();
             }
@@ -246,9 +251,10 @@ impl App {
             let y = inner.top() + 3.0 + i as f32 * 7.0 * st.popup_size.scale();
             p.line_segment([pos2(inner.left(), y), pos2(inner.left() + inner.width() * w, y)], Stroke::new(if i == 0 { 2.5 } else { 1.5 }, fg));
         }
-        // a hint at the second screen when the popup follows the mouse
+        // a hint at the second screen when the popup follows the mouse (where the popup isn't)
         if st.popup_screen == PopupScreen::Mouse {
-            p.text(screen.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, "the mouse's screen", egui::FontId::proportional(10.0), pal.dim);
+            let (at, align) = if matches!(st.popup_pos, TopRight | TopLeft | TopCenter) { (work.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM) } else { (work.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP) };
+            p.text(at, align, "the mouse's screen", egui::FontId::proportional(10.0), pal.dim);
         }
     }
 }

@@ -7,7 +7,7 @@ use crate::model::*;
 use crate::planner::{self, Activity, DayPlan, STEP, Session, Why, fmt_h};
 use crate::planui::{Busy, Do, Look, PlanUi, day_over, length_edit, menu_row, midnight, now};
 use crate::theme::{self, bold, font, icon};
-use crate::views::{Seg, draw_text, draw_text_centered, floor_to, layout_columns};
+use crate::views::{Seg, baseline, block_size, draw_text, draw_text_centered, floor_to, layout_columns};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use egui::{
     self, Align2, Button, Color32, CursorIcon, Id, Key, Modifiers, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rect, RectAlign, Response, RichText, ScrollArea,
@@ -182,7 +182,7 @@ fn grid(ui: &mut Ui, p: &mut PlanUi, l: &Look, days: &[DayPlan], todo: &mut Vec<
             if r.hovered() {
                 ui.painter().circle_filled(b.center(), 14.0, pal.hover);
             }
-            ui.painter().text(b.center(), Align2::CENTER_CENTER, icon::REFRESH, font(12.0), if r.hovered() { pal.text } else { pal.dim });
+            theme::icon_in(ui.painter(), b.center(), icon::REFRESH, 12.0, if r.hovered() { pal.text } else { pal.dim });
             if r.on_hover_text("Shuffle only this day").on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 todo.push(Do::ShuffleDay(d.day));
             }
@@ -274,14 +274,14 @@ fn grid(ui: &mut Ui, p: &mut PlanUi, l: &Look, days: &[DayPlan], todo: &mut Vec<
             for (k, ev) in p.busy.iter().enumerate().filter(|(_, ev)| !ev.all_day) {
                 let (s, e) = ((ev.start - m0).num_minutes().max(a), (ev.end - m0).num_minutes().min(b));
                 if s < e {
-                    segs.push(Seg { ev: k, day: i, s, e, col: 0, ncols: 1 });
+                    segs.push(Seg { ev: k, day: i, s, e, col: 0, ncols: 1, span: 1 });
                 }
             }
             layout_columns(&mut segs, 15);
             for g in &segs {
                 let w = (col_w - 9.0) / g.ncols as f32;
                 let left = x(i) + 3.0 + g.col as f32 * w;
-                let r = Rect::from_min_max(pos2(left, y(g.s) + 0.5), pos2(left + w - 1.0, y(g.e).max(y(g.s) + 11.0) - 1.0));
+                let r = Rect::from_min_max(pos2(left, y(g.s) + 0.5), pos2(left + w * g.span as f32 - 1.0, y(g.e).max(y(g.s) + 11.0) - 1.0));
                 if clip.clip_rect().intersects(r) {
                     draw_busy(&clip, r, &p.busy[g.ev], l);
                     seen.push((r, g.ev));
@@ -575,7 +575,7 @@ fn draw_session(p: &Painter, r: Rect, s: &Session, l: &Look, hot: bool) -> (Opti
     let mut text = r;
     let pin = (r.width() > 64.0 && r.height() > 17.0 && (s.keep || hot)).then(|| {
         let c = pos2(r.right() - 12.0, r.top() + (r.height() / 2.0).min(12.0));
-        p.text(c, Align2::CENTER_CENTER, if s.keep { icon::PINNED } else { icon::UNPINNED }, font(11.0), ink.gamma_multiply(if s.keep { 1.0 } else { 0.8 }));
+        theme::icon_in(p, c, if s.keep { icon::PINNED } else { icon::UNPINNED }, 11.0, ink.gamma_multiply(if s.keep { 1.0 } else { 0.8 }));
         text.max.x -= 18.0;
         Rect::from_center_size(c, vec2(22.0, 20.0))
     });
@@ -598,7 +598,7 @@ fn block_text(p: &Painter, r: Rect, title: &str, start: NaiveDateTime, end: Naiv
         return true; // nobody could read it
     }
     let p = p.with_clip_rect(r.intersect(p.clip_rect()));
-    let size = if tiny { 10.5 } else if r.width() > 420.0 { 14.0 } else { 12.5 };
+    let size = if tiny { block_size(r.height()) } else if r.width() > 420.0 { 14.0 } else { 12.5 };
     let measure = |t: &str| p.layout_no_wrap(t.to_string(), face(size), ink).size();
     let time = |t: String| p.layout_no_wrap(t, font(if tiny { size - 0.5 } else { size - 1.0 }), ink.gamma_multiply(0.85));
     let Vec2 { x: full, y: line } = measure(title);
@@ -608,12 +608,13 @@ fn block_text(p: &Painter, r: Rect, title: &str, start: NaiveDateTime, end: Naiv
         // on one line, with the time if there's room for it
         let room = inner.width() - full - 8.0;
         let g = bidi::galley(&p, title, face(size), ink, inner.width(), 1);
-        let (w, y) = (g.size().x, inner.center().y);
-        let rtl = bidi::starts_rtl(title);
-        p.galley(pos2(bidi::draw_x(&g, inner.left(), inner.right()), y - g.size().y / 2.0), g, ink);
+        // (letters hang a bit low in their line, which shows when there's no room around them)
+        let (w, y) = (g.size().x, inner.center().y - g.size().y / 2.0 - if tiny { 1.0 } else { 0.0 });
+        let line = y + baseline(&g);
+        p.galley(pos2(bidi::draw_x(&g, inner.left(), inner.right()), y), g, ink);
         if room > rest.size().x {
-            let x = if rtl { inner.right() - w - 8.0 - rest.size().x } else { inner.left() + w + 8.0 };
-            p.galley(pos2(x, y - rest.size().y / 2.0), rest, ink);
+            let x = if bidi::starts_rtl(title) { inner.right() - w - 8.0 - rest.size().x } else { inner.left() + w + 8.0 };
+            p.galley(pos2(x, line - baseline(&rest)), rest, ink);
         }
         return full > inner.width();
     }

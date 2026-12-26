@@ -1,17 +1,19 @@
 //! `gcal --demo`: fake calendars and events so the UI can be tried without a Google account.
 
 use crate::app::App;
+use crate::birthdays::{self, BIRTHDAYS_CAL};
 use crate::model::*;
-use chrono::{Datelike, Duration, Local};
+use chrono::{Datelike, Duration};
 
 pub fn fill(app: &mut App) {
     app.calendars = vec![
-        Calendar { id: "me@example.com".into(), name: "Alex Doe".into(), color: [0x03, 0x9b, 0xe5], primary: true, writable: true, selected: true, time_zone: Some("Asia/Jerusalem".into()), default_reminders: vec![Reminder { method: "popup".into(), minutes: 10 }] },
-        Calendar { id: "work".into(), name: "Work".into(), color: [0x0b, 0x80, 0x43], primary: false, writable: true, selected: true, ..Default::default() },
+        Calendar { id: "me@example.com".into(), name: "Alex Doe".into(), color: [0x03, 0x9b, 0xe5], primary: true, writable: true, owner: true, selected: true, time_zone: Some("Asia/Jerusalem".into()), default_reminders: vec![Reminder { method: "popup".into(), minutes: 10 }], ..Default::default() },
+        Calendar { id: "work".into(), name: "Work".into(), color: [0x0b, 0x80, 0x43], primary: false, writable: true, owner: true, selected: true, ..Default::default() },
         Calendar { id: "family".into(), name: "Family".into(), color: [0x8e, 0x24, 0xaa], primary: false, writable: true, selected: true, ..Default::default() },
         Calendar { id: "holidays".into(), name: "Holidays".into(), color: [0xf4, 0x51, 0x1e], primary: false, writable: false, selected: true, ..Default::default() },
+        birthdays::calendar(),
     ];
-    let today = Local::now().date_naive();
+    let today = right_now().date_naive();
     // `GCAL_DEMO_ENGLISH=1` swaps the Hebrew samples for English ones (README screenshots).
     let en = std::env::var_os("GCAL_DEMO_ENGLISH").is_some();
     let t = |he: &'static str, english: &'static str| if en { english } else { he };
@@ -89,7 +91,10 @@ pub fn fill(app: &mut App) {
     add("me@example.com", "Pay rent", 0, 0, 1, true, "");
     add("family", t("ארוחת שישי אצל סבתא", "Dinner at Grandma's"), 4, 19 * 60, 120, false, t("רחוב הרצל 12, תל אביב", "12 Oak Street"));
     add("me@example.com", t("פגישה עם Dan בשעה 12:30", "Lunch with Dan"), 2, 12 * 60 + 30, 60, false, "");
-    add("family", t("יום הולדת לאמא 🎂", "Mom's birthday 🎂"), 6, 0, 1, true, "");
+    let day = today + Duration::days(6);
+    let birthday = birthdays::body(t("יום הולדת לאמא", "Mom's birthday"), day, None);
+    crate::edits::occurrences(BIRTHDAYS_CAL, &birthday, day, day).into_iter().flatten().for_each(|e| app.insert_local(e));
+    app.masters.insert((BIRTHDAYS_CAL.into(), birthday["id"].as_str().unwrap_or_default().into()), birthday);
     // tasks: two already in Google Tasks, two waiting for their time
     use crate::tasks::{GTask, SchedTask, TaskList};
     app.task_lists = vec![TaskList { id: "l1".into(), title: "My Tasks".into() }];
@@ -128,11 +133,13 @@ pub fn fill(app: &mut App) {
     app.gtasks.push(gt("c", t("לשלם חשבון חשמל", "Pay the electric bill"), -1, true));
     app.task_meta.insert(
         crate::tasks::series_key("l1", t("לשלם חשבון חשמל", "Pay the electric bill")),
-        crate::tasks::TaskMeta { minute: Some(8 * 60 + 15), rrule: Some("RRULE:FREQ=WEEKLY;BYDAY=SU,TU,FR".into()), start: Some(today - Duration::days(1)) },
+        crate::tasks::TaskMeta { minute: Some(8 * 60 + 15), rrule: Some("RRULE:FREQ=WEEKLY;BYDAY=SU,TU,FR".into()), start: Some(today - Duration::days(1)), ..Default::default() },
     );
     // the standup series' rule (Mon-Fri), as Google would return it
     if let Some(ev) = app.buckets.values().flatten().filter(|e| e.recurring_event_id.as_deref() == Some("standup")).min_by_key(|e| e.start).cloned() {
-        let master = serde_json::json!({ "start": { "dateTime": ev.start.to_rfc3339() }, "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"] });
+        let mut master = crate::api::event_body(&ev);
+        master["id"] = serde_json::json!("standup");
+        master["recurrence"] = serde_json::json!(["RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"]);
         app.masters.insert((ev.cal_id.clone(), "standup".into()), master);
     }
     app.ensure_tasks_calendar();
@@ -151,7 +158,7 @@ pub fn fill(app: &mut App) {
             if let Some(ev) = app.buckets.values().flatten().filter(|e| e.title.starts_with("1:1") && e.start_date() >= today).min_by_key(|e| e.start) {
                 let anchor = egui::Rect::from_min_size(egui::pos2(973.0, 640.0), egui::vec2(113.0, 20.0));
                 app.cursor = ev.start_date();
-                app.popup = Some(crate::app::Popup { key: ev.key(), anchor, opened: 0, confirm_delete: false });
+                app.popup = Some(crate::app::Popup { key: ev.key(), anchor, opened: 0 });
             }
         }
         Ok(_) => {}

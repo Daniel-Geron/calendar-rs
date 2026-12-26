@@ -6,8 +6,11 @@
 //! keyboard focus, stack when several are open, and pause their timeout while the mouse is
 //! over them. Snooze brings the reminder back after the chosen time.
 
-use crate::config::{PopupAnim, PopupPos, PopupScreen, PopupTheme, Settings, ThemePref};
+use crate::config::{self, PopupAnim, PopupPos, PopupScreen, PopupTheme, Settings, ThemePref};
+use crate::notify::Content;
+use chrono::{DateTime, Local};
 use std::cell::{Cell, RefCell};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -23,22 +26,12 @@ const CLASS: &str = "gcal-rs-popup";
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM: usize = 1;
 const TIMER_LIFE: usize = 2;
+/// In the snooze menu: until the event starts. (The others are minutes.)
+const CMD_START: usize = 100_000;
 const ANIM: Duration = Duration::from_millis(220);
 const FADE_OUT: Duration = Duration::from_millis(150);
 const MAX_OPEN: usize = 4;
 use crate::config::SNOOZE_MINUTES as SNOOZE_CHOICES;
-
-/// What a popup shows.
-#[derive(Clone)]
-pub struct Content {
-    pub title: String,
-    pub lines: Vec<String>,
-    pub join: Option<String>,
-    /// The event's (or calendar's) color.
-    pub color: [u8; 3],
-    /// A reminder (Snooze + Dismiss) rather than an info message (Dismiss only).
-    pub reminder: bool,
-}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Btn {
@@ -69,6 +62,8 @@ struct Look {
 struct Popup {
     hwnd: HWND,
     content: Content,
+    /// The text under the title.
+    lines: Vec<String>,
     look: Look,
     s: f32,
     w: i32,
@@ -92,15 +87,32 @@ struct Popup {
     sound: bool,
 }
 
+impl Popup {
+    /// "In 10 min" goes on counting. True if something else is said now.
+    fn update(&mut self, now: DateTime<Local>) -> bool {
+        let new = self.content.lines(now);
+        // (its size stays)
+        let other = new != self.lines && new.len() == self.lines.len();
+        if other {
+            self.lines = new;
+        }
+        other
+    }
+}
+
+/// What's snoozed (in either style), and until when.
+static SNOOZED: Mutex<Vec<(DateTime<Local>, Content)>> = Mutex::new(Vec::new());
+/// How the line about that begins.
+pub const SNOOZED_UNTIL: &str = "Snoozed until ";
+
 thread_local! {
     static POPUPS: RefCell<Vec<Popup>> = const { RefCell::new(Vec::new()) };
-    static SNOOZED: RefCell<Vec<(Instant, Content)>> = const { RefCell::new(Vec::new()) };
     static ICON: Cell<HICON> = const { Cell::new(std::ptr::null_mut()) };
     static EXIT_WHEN_EMPTY: Cell<bool> = const { Cell::new(false) };
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -197,18 +209,55 @@ pub fn open_count() -> usize {
     POPUPS.with(|p| p.borrow().len())
 }
 
-/// Snoozed reminders whose time has come.
-pub fn take_snoozed() -> Vec<Content> {
-    let now = Instant::now();
-    SNOOZED.with(|s| {
-        let mut s = s.borrow_mut();
-        let (due, wait): (Vec<_>, Vec<_>) = s.drain(..).partition(|(t, _)| *t <= now);
-        *s = wait;
-        due.into_iter().map(|(_, c)| c).collect()
-    })
+/// What's on the screen.
+pub fn open() -> Vec<Content> {
+    let all = |p: &Vec<Popup>| p.iter().filter(|p| p.closing.is_none()).map(|p| p.content.clone()).collect();
+    POPUPS.with(|p| p.try_borrow().map(|p| all(&p)).unwrap_or_default())
 }
 
-fn is_rtl(s: &str) -> bool {
+/// Snoozed reminders whose time has come.
+pub fn take_snoozed(now: DateTime<Local>) -> Vec<Content> {
+    let mut s = SNOOZED.lock().unwrap();
+    let (due, wait): (Vec<_>, Vec<_>) = s.drain(..).partition(|(t, _)| *t <= now);
+    *s = wait;
+    if !due.is_empty() {
+        save_snoozed(&s);
+    }
+    due.into_iter().map(|(_, c)| c).collect()
+}
+
+pub fn snoozed_path() -> std::path::PathBuf {
+    config::data_dir().join("snoozed.json")
+}
+
+/// Keeps what's snoozed for when the PC (or just the helper) starts again.
+fn save_snoozed(v: &[(DateTime<Local>, Content)]) {
+    if EXIT_WHEN_EMPTY.with(|c| c.get()) {
+        return; // (only a test)
+    }
+    if let Ok(s) = serde_json::to_string(v) {
+        config::write_atomic(&snoozed_path(), s);
+    }
+}
+
+/// The ones that were snoozed when the helper ended, unless that's long ago.
+pub fn load_snoozed() {
+    let mut v: Vec<(DateTime<Local>, Content)> = config::read_json(&snoozed_path()).ok().flatten().unwrap_or_default();
+    v.retain(|(t, _)| Local::now() - *t < chrono::Duration::hours(12));
+    *SNOOZED.lock().unwrap() = v;
+}
+
+/// This reminder comes back then.
+pub fn snooze_until(mut c: Content, back: DateTime<Local>) {
+    let h24 = Settings::load().use_24h;
+    let text: Vec<&str> = c.body.lines().filter(|l| !l.starts_with(SNOOZED_UNTIL)).take(2).collect();
+    c.body = format!("{}\n{SNOOZED_UNTIL}{}", text.join("\n"), crate::model::fmt_time(&back, h24));
+    let mut s = SNOOZED.lock().unwrap();
+    s.push((back, c));
+    save_snoozed(&s);
+}
+
+pub(crate) fn is_rtl(s: &str) -> bool {
     for ch in s.chars() {
         let c = ch as u32;
         if (0x0590..=0x08ff).contains(&c) || (0xfb1d..=0xfdff).contains(&c) || (0xfe70..=0xfeff).contains(&c) {
@@ -221,7 +270,7 @@ fn is_rtl(s: &str) -> bool {
     false
 }
 
-fn font(px: f32, weight: i32, face: &str) -> HFONT {
+pub(crate) fn font(px: f32, weight: i32, face: &str) -> HFONT {
     let f = wide(face);
     unsafe { CreateFontW(-(px.round() as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, OUT_DEFAULT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, CLEARTYPE_QUALITY as _, 0, f.as_ptr()) }
 }
@@ -252,7 +301,7 @@ fn text_width(hdc: HDC, f: HFONT, s: &str) -> i32 {
     sz.cx
 }
 
-fn line_height(hdc: HDC, f: HFONT) -> i32 {
+pub(crate) fn line_height(hdc: HDC, f: HFONT) -> i32 {
     let mut tm: TEXTMETRICW = unsafe { std::mem::zeroed() };
     unsafe {
         SelectObject(hdc, f);
@@ -285,7 +334,7 @@ fn layout(p: &mut Popup) {
         y += th + px(4.0);
         let lh = line_height(hdc, p.fonts[1]);
         p.line_rcs.clear();
-        for _ in p.content.lines.iter().take(3) {
+        for _ in p.lines.iter().take(3) {
             p.line_rcs.push(RECT { left, top: y, right: left + inner, bottom: y + lh });
             y += lh + px(2.0);
         }
@@ -369,7 +418,7 @@ fn paint(p: &Popup, hdc: HDC) {
     let hdr = RECT { left: left + isz + px(8.0), top: pad - px(1.0), right: p.w - pad - px(30.0), bottom: pad + isz + px(1.0) };
     text(hdc, p.fonts[2], l.dim, "Calendar", &hdr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
     text(hdc, p.fonts[0], l.fg, &p.content.title, &p.title_rc, DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
-    for (line, rc) in p.content.lines.iter().zip(&p.line_rcs) {
+    for (line, rc) in p.lines.iter().zip(&p.line_rcs) {
         text(hdc, p.fonts[1], l.dim, line, rc, DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     for (b, rc, label) in &p.buttons {
@@ -421,11 +470,13 @@ fn register_class() {
 /// Shows a popup. `sound`: play the reminder sound from the settings.
 pub fn show(content: Content, settings: &Settings, sound: bool) {
     register_class();
-    // too many open: close the oldest
+    // an older one about the same event closes, and when there are too many, the oldest ones
     let old: Vec<HWND> = POPUPS.with(|p| {
         let p = p.borrow();
-        let live: Vec<HWND> = p.iter().filter(|x| x.closing.is_none()).map(|x| x.hwnd).collect();
-        live.iter().take((live.len() + 1).saturating_sub(MAX_OPEN)).copied().collect()
+        let same = |x: &&Popup| !content.about.is_empty() && x.content.about == content.about;
+        let (same, others): (Vec<&Popup>, Vec<&Popup>) = p.iter().filter(|x| x.closing.is_none()).partition(same);
+        let n = (others.len() + 1).saturating_sub(MAX_OPEN);
+        same.iter().chain(&others[..n]).map(|x| x.hwnd).collect()
     });
     for h in old {
         close(h);
@@ -443,6 +494,7 @@ pub fn show(content: Content, settings: &Settings, sound: bool) {
     let now = Instant::now();
     let mut p = Popup {
         hwnd: std::ptr::null_mut(),
+        lines: content.lines(Local::now()),
         content,
         look,
         s,
@@ -495,7 +547,7 @@ pub fn show(content: Content, settings: &Settings, sound: bool) {
     restack(Some(hwnd));
     unsafe {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(hwnd, TIMER_LIFE, 250, None);
+        SetTimer(hwnd, TIMER_LIFE, if look.timeout > 0 { 250 } else { 1000 }, None);
     }
 }
 
@@ -589,16 +641,15 @@ fn close(hwnd: HWND) {
     restack(None);
 }
 
-fn snooze(hwnd: HWND, minutes: u32) {
-    let c = POPUPS.with(|v| v.borrow().iter().find(|p| p.hwnd == hwnd).map(|p| p.content.clone()));
-    if let Some(mut c) = c {
-        c.lines.retain(|l| !l.starts_with("Snoozed"));
-        let back = chrono::Local::now() + chrono::Duration::minutes(minutes as i64);
-        c.lines.insert(0, format!("Snoozed until {}", back.format("%H:%M")));
-        c.lines.truncate(3);
-        SNOOZED.with(|s| s.borrow_mut().push((Instant::now() + Duration::from_secs(minutes as u64 * 60), c)));
+fn snooze(hwnd: HWND, back: DateTime<Local>) {
+    if let Some(c) = with(hwnd, |p| p.content.clone()) {
+        snooze_until(c, back);
     }
     close(hwnd);
+}
+
+fn in_minutes(m: u32) -> DateTime<Local> {
+    Local::now() + chrono::Duration::minutes(m as i64)
 }
 
 fn hit(p: &Popup, x: i32, y: i32) -> Option<Btn> {
@@ -685,9 +736,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 };
                 match b {
                     Some(Btn::Close) | Some(Btn::Dismiss) => close(hwnd),
-                    Some(Btn::Snooze) => snooze(hwnd, snooze_m),
+                    Some(Btn::Snooze) => snooze(hwnd, in_minutes(snooze_m)),
                     Some(Btn::SnoozeMenu) => {
                         let menu = CreatePopupMenu();
+                        let start = with(hwnd, |p| p.content.starts_later(Local::now())).flatten();
+                        if start.is_some() {
+                            AppendMenuW(menu, MF_STRING, CMD_START, wide("Snooze until it starts").as_ptr());
+                            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                        }
                         for m in SNOOZE_CHOICES {
                             let w = wide(&format!("Snooze {}", snooze_label(m)));
                             AppendMenuW(menu, MF_STRING, m as usize, w.as_ptr());
@@ -699,8 +755,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         SetForegroundWindow(hwnd);
                         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd, std::ptr::null());
                         DestroyMenu(menu);
-                        if cmd > 0 {
-                            snooze(hwnd, cmd as u32);
+                        match start.filter(|_| cmd as usize == CMD_START) {
+                            Some(t) => snooze(hwnd, t),
+                            None if cmd > 0 => snooze(hwnd, in_minutes(cmd as u32)),
+                            None => {}
                         }
                     }
                     Some(Btn::Join) => {
@@ -710,7 +768,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         close(hwnd);
                     }
                     None => {
-                        crate::notify::open_app();
+                        crate::notify::open_app(with(hwnd, |p| p.content.wanted()).flatten().as_ref());
                         close(hwnd);
                     }
                 }
@@ -721,6 +779,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let expire = with(hwnd, |p| p.closing.is_none() && p.look.timeout > 0 && !p.inside && p.last_touch.elapsed() >= Duration::from_secs(p.look.timeout as u64)).unwrap_or(false);
                     if expire {
                         close(hwnd);
+                    } else if with(hwnd, |p| p.update(Local::now())).unwrap_or(false) {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 } else if wp == TIMER_ANIM {
                     enum Step {

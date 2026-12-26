@@ -1,9 +1,12 @@
 //! Paths, OAuth client credentials, user settings and the on-disk event cache.
 
 use crate::model::{Calendar, Event, Ym};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub fn data_dir() -> PathBuf {
     #[cfg(not(test))]
@@ -16,6 +19,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// Tests never read or write the real settings: each has a folder of its own, deleted when it ends.
+/// (What it does in the background uses the same one.)
 #[cfg(test)]
 fn test_dir() -> PathBuf {
     struct Dir(PathBuf);
@@ -27,7 +31,24 @@ fn test_dir() -> PathBuf {
     thread_local! {
         static DIR: Dir = Dir(std::env::temp_dir().join(format!("gcal-rs-test-{}-{:?}", std::process::id(), std::thread::current().id())));
     }
-    DIR.with(|d| d.0.clone())
+    FOLDER.with_borrow(|d| d.clone()).unwrap_or_else(|| DIR.with(|d| d.0.clone()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The folder of the test this thread works for.
+    static FOLDER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs something in the background.
+pub fn in_background(f: impl FnOnce() + Send + 'static) {
+    #[cfg(test)]
+    let dir = test_dir();
+    std::thread::spawn(move || {
+        #[cfg(test)]
+        FOLDER.set(Some(dir));
+        f()
+    });
 }
 
 /// `gcal --demo`: made-up calendars, nothing saved. Tests always run like this.
@@ -37,10 +58,104 @@ pub fn demo() -> bool {
 
 /// Writes a file so readers never see it half-written (the background helper reads these files
 /// while the app saves them): write a temp file, then rename it over the old one.
-pub fn write_atomic(path: &std::path::Path, data: impl AsRef<[u8]>) {
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>) {
+    if demo() && !cfg!(test) {
+        return;
+    }
+    // (each process has its own, or one could rename what the other is still writing)
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, data).is_ok() {
+        // (someone may just be reading the old one)
+        for _ in 0..10 {
+            if std::fs::rename(&tmp, path).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// Reads a file. None if there isn't one; an error if it's there but can't be read right now.
+fn read_text(path: &Path) -> std::io::Result<Option<String>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(s) => return Ok(Some(s.trim_start_matches('\u{feff}').to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if tries >= 10 => return Err(e),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// Keeps a copy of a file nobody can make sense of (cut off by a full disk, say): the next save
+/// writes over it.
+fn keep_bad(path: &Path) {
+    let _ = std::fs::copy(path, path.with_extension("bad.json"));
+}
+
+/// Reads one of this app's files. An error means there is one, but it can't be read right now: it
+/// must not be written over then.
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+    let Some(text) = read_text(path)? else { return Ok(None) };
+    let v = serde_json::from_str(&text).ok();
+    if v.is_none() {
+        keep_bad(path);
+    }
+    Ok(v)
+}
+
+/// Reads settings. One that can't be read (from a newer version, say) is the way it is by
+/// default, and all the others stay.
+pub fn read_settings<T: Default + Serialize + DeserializeOwned>(path: &Path) -> T {
+    let Ok(Some(text)) = read_text(path) else { return T::default() };
+    if let Ok(v) = serde_json::from_str(&text) {
+        return v;
+    }
+    keep_bad(path);
+    let Ok(file) = serde_json::from_str::<Map<String, Value>>(&text) else { return T::default() };
+    let Ok(Value::Object(mut all)) = serde_json::to_value(T::default()) else { return T::default() };
+    for (k, v) in file {
+        let was = all.insert(k.clone(), v);
+        if serde_json::from_value::<T>(Value::Object(all.clone())).is_err() {
+            match was {
+                Some(w) => all.insert(k, w),
+                None => all.remove(&k),
+            };
+        }
+    }
+    serde_json::from_value(Value::Object(all)).unwrap_or_default()
+}
+
+/// Only one at a time: the app and its background helper both change some files.
+pub struct Turn(windows_sys::Win32::Foundation::HANDLE);
+
+impl Turn {
+    pub fn wait(what: &str) -> Turn {
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let name: Vec<u16> = format!("Local\\gcal-rs-{what}").encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if !h.is_null() {
+                WaitForSingleObject(h, 5000);
+            }
+            Turn(h)
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
     }
 }
 
@@ -357,6 +472,9 @@ pub struct Settings {
     pub default_duration: u32,
     /// Background reminders (works when the app is closed).
     pub notifications: bool,
+    /// Every event also notifies when it starts, and when it ends (on this PC).
+    pub notify_every_start: bool,
+    pub notify_every_end: bool,
     pub notify_sound: bool,
     /// Default snooze length offered in notifications (minutes).
     pub snooze_minutes: u32,
@@ -365,6 +483,10 @@ pub struct Settings {
     pub show_tasks: bool,
     /// Task list new tasks go to.
     pub default_task_list: Option<String>,
+    /// The color of tasks, if it isn't the usual one.
+    pub tasks_color: Option<[u8; 3]>,
+    /// ...and that of birthdays.
+    pub birthdays_color: Option<[u8; 3]>,
     /// Per-calendar visibility toggled by the user. Missing => use Google's `selected` flag.
     pub cal_visible: HashMap<String, bool>,
     // ---- notification look and sound
@@ -413,11 +535,15 @@ impl Default for Settings {
             week_numbers: false,
             default_duration: 60,
             notifications: true,
+            notify_every_start: false,
+            notify_every_end: false,
             notify_sound: true,
             snooze_minutes: 5,
             labels: default_labels(),
             show_tasks: true,
             default_task_list: None,
+            tasks_color: None,
+            birthdays_color: None,
             cal_visible: HashMap::new(),
             notify_style: NotifyStyle::Windows,
             popup_pos: PopupPos::BottomRight,
@@ -447,10 +573,7 @@ impl Settings {
         data_dir().join("settings.json")
     }
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
+        read_settings(&Self::path())
     }
     pub fn save(&self) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
@@ -471,10 +594,8 @@ impl Cache {
         data_dir().join("cache.json")
     }
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        // (nothing to keep if it can't be read: it's all at Google)
+        read_text(&Self::path()).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
     pub fn save(&self) {
         if let Ok(s) = serde_json::to_string(self) {

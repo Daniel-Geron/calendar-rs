@@ -16,6 +16,10 @@ pub trait App {
     /// Non-UI work (draining channels, timers). Called before every `ui`.
     fn logic(&mut self, ctx: &egui::Context);
     fn ui(&mut self, ui: &mut egui::Ui);
+    /// The user wants to close the window. `false`: it stays, they have to know something first.
+    fn may_close(&mut self) -> bool {
+        true
+    }
     /// The user closed the window.
     fn on_close(&mut self, _window: Option<WindowPlace>) {}
     /// It was closed `_waited` ago, and is gone from the screen. What now?
@@ -255,6 +259,12 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
                 return;
             }
             WindowEvent::CloseRequested => {
+                if self.app.as_mut().is_some_and(|app| !app.may_close()) {
+                    unminimize(&gfx.window);
+                    gfx.window.focus_window();
+                    gfx.window.request_redraw();
+                    return;
+                }
                 let place = current_place(&gfx.window);
                 gfx.window.set_visible(false);
                 if let Some(app) = self.app.as_mut() {
@@ -292,6 +302,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
                     self.closed = None;
                     self.show_all = true;
                     gfx.window.set_visible(true);
+                    unminimize(&gfx.window);
                     gfx.window.request_redraw();
                 }
             }
@@ -315,6 +326,12 @@ fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get() as _),
         _ => None,
+    }
+}
+
+fn unminimize(window: &Window) {
+    if window.is_minimized() == Some(true) {
+        window.set_minimized(false);
     }
 }
 

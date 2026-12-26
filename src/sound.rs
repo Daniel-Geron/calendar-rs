@@ -42,6 +42,9 @@ pub fn play(settings: &Settings, repeat: bool) {
 }
 
 pub fn play_file(path: &std::path::Path, volume: u32, repeat: bool) {
+    if cfg!(test) {
+        return;
+    }
     stop();
     let p = path.to_string_lossy().replace('"', "");
     if !mci(&format!("open \"{p}\" type mpegvideo alias {ALIAS}")) {

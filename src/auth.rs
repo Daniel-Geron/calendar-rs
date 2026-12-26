@@ -1,6 +1,7 @@
 //! Google OAuth 2.0 for installed apps: system browser + loopback redirect + PKCE.
 //! No embedded browser. The refresh token is kept in Windows Credential Manager.
 
+use crate::api::NO_CONNECTION;
 use crate::config::ClientCreds;
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -11,8 +12,14 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(not(test))]
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+#[cfg(not(test))]
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+#[cfg(not(test))]
+const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
+#[cfg(test)]
+use crate::nettest::{AUTH_URL, REVOKE_URL, TOKEN_URL};
 /// Calendar, Tasks, and Drive files this app creates (for uploading attachments).
 const SCOPE: &str = "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/drive.file";
 const KEYRING_SERVICE: &str = "gcal-rs";
@@ -57,7 +64,7 @@ pub fn enc(s: &str) -> String {
     out
 }
 
-fn dec(s: &str) -> String {
+pub fn dec(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -82,6 +89,9 @@ fn dec(s: &str) -> String {
 }
 
 pub fn stored_refresh_token() -> Option<String> {
+    if cfg!(test) {
+        return None; // (tests stay away from the real one)
+    }
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .ok()?
         .get_password()
@@ -90,12 +100,18 @@ pub fn stored_refresh_token() -> Option<String> {
 }
 
 pub fn store_refresh_token(token: &str) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .and_then(|e| e.set_password(token))
-        .map_err(|e| format!("Could not save credentials: {e}"))
+        .map_err(|e| format!("Windows didn't keep your sign-in ({e}). Until it does, you have to sign in every time, and there are no notifications."))
 }
 
 pub fn clear_refresh_token() {
+    if cfg!(test) {
+        return;
+    }
     if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
         let _ = e.delete_credential();
     }
@@ -119,7 +135,7 @@ const FAIL_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Sign-in faile
 /// cancels, or 10 minutes pass. Call from a background thread.
 pub fn sign_in(client: &ClientCreds, cancel: &AtomicBool) -> Result<Grant, String> {
     let listener =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("Could not open port: {e}"))?;
+        TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("Couldn't open a port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}");
 
@@ -136,7 +152,9 @@ pub fn sign_in(client: &ClientCreds, cancel: &AtomicBool) -> Result<Grant, Strin
         challenge,
         state
     );
-    open::that_detached(&url).map_err(|e| format!("Could not open your browser: {e}"))?;
+    if !crate::outside::open(&url) {
+        return Err("Couldn't open your browser.".into());
+    }
 
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(600);
@@ -225,14 +243,18 @@ struct TokenResp {
 
 fn post_token(form: &[(&str, &str)]) -> Result<TokenResp, String> {
     let mut resp = agent()
-        .post(TOKEN_URL)
+        .post(format!("{TOKEN_URL}"))
         .send_form(form.iter().copied())
-        .map_err(|e| format!("Network error: {e}"))?;
+        .map_err(|e| format!("{NO_CONNECTION}: {e}"))?;
+    let status = resp.status().as_u16();
     let body = resp
         .body_mut()
         .read_to_string()
-        .map_err(|e| format!("Network error: {e}"))?;
-    serde_json::from_str(&body).map_err(|_| format!("Unexpected response from Google: {body}"))
+        .map_err(|e| format!("{NO_CONNECTION}: {e}"))?;
+    if status >= 500 {
+        return Err(format!("{NO_CONNECTION}: Google's sign-in is busy ({status})")); // (tried again later)
+    }
+    serde_json::from_str(&body).map_err(|_| format!("Unexpected response from Google: {}", body.chars().take(120).collect::<String>()))
 }
 
 fn exchange_code(
@@ -290,7 +312,11 @@ pub fn refresh_access(client: &ClientCreds, refresh: &str) -> Result<(String, u6
 
 /// Best-effort revoke on sign-out.
 pub fn revoke(token: &str) {
-    let _ = agent()
-        .post("https://oauth2.googleapis.com/revoke")
-        .send_form([("token", token)]);
+    // (nobody hears if it doesn't get there)
+    for wait in [1, 5, 0] {
+        if agent().post(format!("{REVOKE_URL}")).send_form([("token", token)]).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { wait }));
+    }
 }

@@ -4,6 +4,8 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike}
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 
+pub use crate::html::strip_html;
+
 pub type Ym = (i32, u32);
 pub type EvKey = (String, String); // (calendar id, event id)
 
@@ -15,6 +17,10 @@ pub struct Calendar {
     pub color: [u8; 3],
     pub primary: bool,
     pub writable: bool,
+    /// It's yours: you can rename or delete it.
+    pub owner: bool,
+    /// It has a name of its own in your list.
+    pub renamed: bool,
     /// Google's own "selected" flag, used as default visibility.
     pub selected: bool,
     /// IANA time zone, e.g. "Asia/Jerusalem" (needed for recurring events).
@@ -92,6 +98,10 @@ pub struct Event {
     pub attachments: Vec<Attachment>,
     /// Added by the day planner (private extended property), so it can be replaced.
     pub planned: bool,
+    /// Also notifies when it ends (private extended property, see `remind.rs`).
+    pub notify_end: bool,
+    /// Whose birthday it is, if its day comes from elsewhere (see `birthdays::whose`).
+    pub contact: Option<String>,
 }
 
 impl Event {
@@ -103,6 +113,9 @@ impl Event {
     }
     pub fn recurring(&self) -> bool {
         self.recurring_event_id.is_some()
+    }
+    pub fn birthday(&self) -> bool {
+        self.event_type == crate::birthdays::BIRTHDAY
     }
     pub fn start_date(&self) -> NaiveDate {
         self.start.date_naive()
@@ -253,6 +266,16 @@ pub fn week_start(d: NaiveDate, monday: bool) -> NaiveDate {
     d - Duration::days(off as i64)
 }
 
+/// The number of the week `d` is in: the first one of a year has its first Thursday. (A week that
+/// begins on a Sunday has the number of the days after that one.)
+pub fn week_nr(d: NaiveDate, monday: bool) -> u32 {
+    (week_start(d, monday) + Duration::days(if monday { 3 } else { 4 })).iso_week().week()
+}
+
+pub fn is_weekend(d: NaiveDate) -> bool {
+    matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
+}
+
 pub fn local_midnight(d: NaiveDate) -> DateTime<Local> {
     local_at(d, 0)
 }
@@ -270,8 +293,65 @@ pub fn local_at(d: NaiveDate, minutes: i64) -> DateTime<Local> {
     }
 }
 
+/// The same time, that many days later.
+pub fn days_later(t: &DateTime<Local>, days: i64) -> DateTime<Local> {
+    local_at(t.date_naive() + Duration::days(days), minute_of_day(t) as i64)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What time it is in a test, if it says so.
+    pub static NOW: std::cell::Cell<Option<chrono::NaiveDateTime>> = const { std::cell::Cell::new(None) };
+}
+
+/// What time it is.
+pub fn right_now() -> DateTime<Local> {
+    #[cfg(test)]
+    if let Some(t) = NOW.get() {
+        return Local.from_local_datetime(&t).earliest().unwrap_or_else(|| Local.from_utc_datetime(&t));
+    }
+    #[cfg(test)]
+    return Local::now() + *STARTED;
+    #[cfg(not(test))]
+    Local::now()
+}
+
+/// With GCAL_TEST_TIME=23:50 the tests run as if they had been started at that time today.
+#[cfg(test)]
+static STARTED: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    let Ok(t) = std::env::var("GCAL_TEST_TIME") else { return Duration::zero() };
+    let now = Local::now().naive_local();
+    now.date().and_time(chrono::NaiveTime::parse_from_str(&t, "%H:%M").expect("GCAL_TEST_TIME=hh:mm")) - now
+});
+
 pub fn minute_of_day(t: &DateTime<Local>) -> u32 {
     t.hour() * 60 + t.minute()
+}
+
+/// A date in this format, with the year if it isn't this one.
+fn with_year(d: NaiveDate, format: &str) -> String {
+    let year = if d.year() == right_now().year() { "" } else { ", %Y" };
+    d.format(&format!("{format}{year}")).to_string()
+}
+
+/// "Friday, December 25"
+pub fn long_day(d: NaiveDate) -> String {
+    with_year(d, "%A, %B %-d")
+}
+
+/// "Fri, Dec 25"
+pub fn day_label(d: NaiveDate) -> String {
+    with_year(d, "%a, %b %-d")
+}
+
+/// "December 25"
+pub fn month_day(d: NaiveDate) -> String {
+    with_year(d, "%B %-d")
+}
+
+/// "Dec 25"
+pub fn short_day(d: NaiveDate) -> String {
+    with_year(d, "%b %-d")
 }
 
 pub fn fmt_minutes(m: u32, h24: bool) -> String {
@@ -299,49 +379,29 @@ pub fn fmt_time_range(s: &DateTime<Local>, e: &DateTime<Local>, h24: bool) -> St
     format!("{a} – {b}")
 }
 
+/// "45 mins", "1 hr", "1 hr 15 mins", "2 days"
 pub fn fmt_duration(mins: i64) -> String {
-    if mins < 60 {
-        format!("{mins} mins")
-    } else if mins % 60 == 0 {
-        let h = mins / 60;
-        if h == 1 { "1 hr".into() } else { format!("{h} hrs") }
-    } else {
-        format!("{:.1} hrs", mins as f32 / 60.0)
+    let part = |n: i64, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+    let (days, hours, m) = (mins / 1440, mins / 60, mins % 60);
+    match (mins % 1440, hours, m) {
+        (0, ..) if days > 0 => part(days, "day"),
+        (_, 0, m) => part(m, "min"),
+        (_, h, 0) => part(h, "hr"),
+        (_, h, m) => format!("{} {}", part(h, "hr"), part(m, "min")),
     }
-}
-
-/// Very small HTML → text for event descriptions (Google stores some as HTML).
-pub fn strip_html(s: &str) -> String {
-    let s = s
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("</p>", "\n")
-        .replace("</div>", "\n")
-        .replace("</li>", "\n");
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            c if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .trim()
-        .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_of_weeks() {
+        let nr = |m: u32, d: u32, monday: bool| week_nr(NaiveDate::from_ymd_opt(if m > 6 { 2026 } else { 2027 }, m, d).unwrap(), monday);
+        // (2026 has 53 weeks)
+        assert_eq!([nr(12, 20, false), nr(12, 26, false), nr(12, 27, false), nr(1, 2, false), nr(1, 3, false), nr(1, 9, false)], [52, 52, 53, 53, 1, 1]);
+        assert_eq!([nr(12, 21, true), nr(12, 27, true), nr(12, 28, true), nr(1, 3, true), nr(1, 4, true)], [52, 52, 53, 53, 1]);
+    }
 
     #[test]
     fn month_helpers() {
@@ -364,6 +424,8 @@ mod tests {
         let d = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
         assert_eq!(fmt_time_range(&local_at(d, 9 * 60), &local_at(d, 10 * 60 + 30), false), "9 – 10:30am");
         assert_eq!(fmt_time_range(&local_at(d, 11 * 60), &local_at(d, 13 * 60), false), "11am – 1pm");
+        let lengths = [0, 1, 45, 60, 75, 90, 121, 180, 1440, 1500, 2880].map(fmt_duration);
+        assert_eq!(lengths, ["0 mins", "1 min", "45 mins", "1 hr", "1 hr 15 mins", "1 hr 30 mins", "2 hrs 1 min", "3 hrs", "1 day", "25 hrs", "2 days"]);
     }
 
     #[test]
@@ -381,10 +443,6 @@ mod tests {
         assert_eq!(e.title_or_default(), "(No title)");
     }
 
-    #[test]
-    fn rtl_reordered_ltr_untouched() {
-        assert_eq!(strip_html("a<br>b &amp; <b>c</b>"), "a\nb & c");
-    }
 }
 
 /// True for a plain web address (`http://` or `https://`) that is safe to hand to Windows.
@@ -430,7 +488,7 @@ pub fn open_web(url: &str) -> bool {
     if !is_web_link(url) {
         return false;
     }
-    open::that_detached(url.trim()).is_ok()
+    crate::outside::open(url.trim())
 }
 
 #[cfg(test)]

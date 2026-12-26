@@ -1,7 +1,7 @@
 //! Colors, fonts (Windows system fonts) and egui style.
 
 use egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Stroke, TextStyle,
     Theme,
 };
 use std::path::PathBuf;
@@ -46,6 +46,8 @@ pub mod icon {
     pub const REDO: &str = "\u{E7A6}";
     pub const PINNED: &str = "\u{E840}";
     pub const UNPINNED: &str = "\u{E718}";
+    /// (There's none in those: it's from Segoe UI Symbol.)
+    pub const CAKE: &str = "\u{1F382}";
 }
 
 #[derive(Clone, Copy)]
@@ -156,9 +158,10 @@ pub fn setup_fonts(ctx: &egui::Context) {
     } else {
         boldf.extend(prop.clone());
     }
-    for (name, data) in [("icons", icons), ("symbols", symbols)] {
+    for (name, data, down) in [("icons", icons, ICON_DOWN), ("symbols", symbols, 0.0)] {
         if let Some(b) = data {
-            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(b)));
+            let tweak = FontTweak { y_offset_factor: down, ..Default::default() };
+            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(b).tweak(tweak)));
             prop.push(name.into());
             boldf.push(name.into());
         }
@@ -226,6 +229,21 @@ pub fn setup_style(ctx: &egui::Context) {
     }
 }
 
+/// How much lower than their font has them icons are drawn (part of their size), so they're level
+/// with the text beside them.
+pub const ICON_DOWN: f32 = 0.15;
+
+/// An icon exactly in the middle of a shape.
+pub fn icon_in(p: &egui::Painter, center: egui::Pos2, ic: &str, size: f32, color: Color32) {
+    if ic == icon::CAKE {
+        // (that font has it at another height)
+        let g = p.layout_no_wrap(ic.into(), font(size), color);
+        p.galley(center - g.mesh_bounds.center().to_vec2(), g, color);
+        return;
+    }
+    p.text(center - egui::vec2(0.0, size * ICON_DOWN), egui::Align2::CENTER_CENTER, ic, font(size), color);
+}
+
 /// A Windows 11 style checkbox: a clear outline when off, filled with the accent color when on.
 pub fn check(ui: &mut egui::Ui, on: &mut bool, text: impl Into<String>) -> egui::Response {
     let mut resp = choice(ui, *on, text.into(), false);
@@ -266,7 +284,8 @@ fn choice(ui: &mut egui::Ui, on: bool, text: String, round: bool) -> egui::Respo
     let accent = v.selection.stroke.color;
     // the mark on the accent color: dark on the light blue of the dark theme, white otherwise
     let mark = if v.dark_mode { hex(0x062e6f) } else { Color32::WHITE };
-    let b = Rect::from_center_size(pos2(r.left() + bx / 2.0, r.center().y), vec2(bx, bx));
+    // (the middle of the letters is a bit under the middle of their line)
+    let b = Rect::from_center_size(pos2(r.left() + bx / 2.0, r.center().y + 1.0), vec2(bx, bx));
     let enabled = ui.is_enabled();
     let fade = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
     let border = if resp.hovered() { v.text_color() } else { v.weak_text_color() };

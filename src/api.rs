@@ -1,91 +1,210 @@
 //! Thin Google Calendar v3 REST client.
 
-use crate::auth::{self, REAUTH, agent, enc};
+use crate::auth::{self, agent, enc};
+use crate::birthdays::{self, BIRTHDAY, BIRTHDAYS_CAL};
 use crate::config::ClientCreds;
 use crate::model::{Attachment, Attendee, Calendar, Event, Reminder, modern_calendar_color};
+use crate::recur::Place;
+use crate::remind;
 use crate::tasks::{GTask, TaskList};
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::io::Seek;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(not(test))]
 const BASE: &str = "https://www.googleapis.com/calendar/v3";
+#[cfg(not(test))]
 const TASKS: &str = "https://tasks.googleapis.com/tasks/v1";
+#[cfg(not(test))]
+const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
+/// (Tests ask a pretend Google on this PC.)
+#[cfg(test)]
+use crate::nettest::{BASE, TASKS, UPLOAD};
 
-/// The sign-in doesn't include the Tasks / Drive permission yet (signed in before they existed).
-pub const NEED_SCOPE: &str = "Tasks and attachments need one more permission from Google. Use Reconnect to grant it.";
+/// Errors begin with this when Google can't be reached.
+pub const NO_CONNECTION: &str = "Network error";
+
+/// How long sending a file may take.
+const UPLOAD_TIME: Duration = Duration::from_secs(20 * 60);
+
+/// The sign-in doesn't include every permission: from before Tasks and attachments existed, or a box
+/// on Google's page wasn't ticked.
+pub const NEED_SCOPE: &str = "Some permissions from Google are missing (for events, tasks or files you attach). Click Reconnect and tick all of them.";
 /// Prefix of errors for an API that is switched off in the user's Cloud project.
 pub const API_OFF: &str = "API_OFF:";
 
 type HttpResult = Result<ureq::http::Response<ureq::Body>, ureq::Error>;
 
+fn no_connection(e: impl std::fmt::Display) -> String {
+    format!("{NO_CONNECTION}: {e}")
+}
+
+/// The HTTP status in an error from here ("Google Calendar error 404: Not Found"), or 0.
+pub fn status_of(e: &str) -> u16 {
+    let (who, rest) = e.split_once(" error ").unwrap_or_default();
+    if who.starts_with("Google") { rest.get(..3).and_then(|n| n.parse().ok()).unwrap_or(0) } else { 0 }
+}
+
+/// Google is only busy: the same request can work in a moment. (Also 401: that's for a token that's
+/// brand-new, or `exec` would have got one. A sign-in that ended doesn't get any: `REAUTH`.)
+pub fn is_busy(status: u16, text: &str) -> bool {
+    let text = text.to_lowercase();
+    match status {
+        401 | 429 | 500 | 502 | 503 | 504 => true,
+        403 => text.contains("ratelimitexceeded") || text.contains("rate limit"),
+        _ => false,
+    }
+}
+
+/// An error that passes: no internet, or Google is busy.
+pub fn passes(e: &str) -> bool {
+    e.starts_with(NO_CONNECTION) || is_busy(status_of(e), e)
+}
+
+/// A change that didn't get through, but can go on later: when there's a connection again, or
+/// when someone has signed in again.
+pub fn can_wait(e: &str) -> bool {
+    e.starts_with(NO_CONNECTION) || e == auth::REAUTH
+}
+
+/// What an answer that isn't OK means. `who` answered: "Google Calendar".
+fn error_text(who: &str, status: u16, text: &str) -> String {
+    let msg = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(String::from))
+        .unwrap_or_else(|| text.chars().take(200).collect());
+    if status == 403 && (msg.contains("insufficient authentication scopes") || text.contains("SCOPE_INSUFFICIENT")) {
+        return NEED_SCOPE.into();
+    }
+    if status == 403 && (msg.contains("has not been used in project") || msg.contains("is disabled")) {
+        return format!("{API_OFF}{msg}");
+    }
+    format!("{who} error {status}: {msg}")
+}
+
+/// The name of the API that's switched off, from such an error.
+pub fn api_name(e: &str) -> &'static str {
+    ["Google Tasks API", "Google Drive API", "Google Calendar API"].into_iter().find(|s| e.contains(s)).unwrap_or("A Google API")
+}
+
 pub struct Api {
+    access: Mutex<Access>,
+    /// While one request asks for a new token, the others wait for it.
+    asking: Mutex<()>,
+}
+
+/// Someone's sign-in.
+struct Access {
     client: ClientCreds,
     refresh: String,
-    access: Mutex<Option<(String, Instant)>>,
+    /// What requests need, and until when it's good.
+    token: Option<(String, Instant)>,
+    /// Google doesn't take it any more.
+    ended: bool,
+    /// Which one it is: it goes up when someone signs in again.
+    nr: u32,
 }
 
 impl Api {
-    pub fn new(client: ClientCreds, refresh: String, access: Option<(String, u64)>) -> Self {
-        let access = access.map(|(t, exp)| (t, Instant::now() + Duration::from_secs(exp)));
-        Self { client, refresh, access: Mutex::new(access) }
+    pub fn new(client: ClientCreds, refresh: String, token: Option<(String, u64)>) -> Self {
+        let token = token.map(|(t, secs)| (t, Instant::now() + Duration::from_secs(secs)));
+        Self { access: Mutex::new(Access { client, refresh, token, ended: false, nr: 0 }), asking: Mutex::new(()) }
     }
 
-    pub fn refresh_token(&self) -> &str {
-        &self.refresh
+    fn access(&self) -> MutexGuard<'_, Access> {
+        self.access.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Someone has signed in again: from now on it's that one.
+    pub fn renew(&self, new: Api) {
+        let new = new.access.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut a = self.access();
+        *a = Access { nr: a.nr + 1, ..new };
+    }
+
+    /// This sign-in is no good any more. (An error that says so may be about the one before.)
+    pub fn ended(&self) -> bool {
+        self.access().ended
+    }
+
+    pub fn refresh_token(&self) -> String {
+        self.access().refresh.clone()
     }
 
     fn token(&self) -> Result<String, String> {
-        let mut guard = self.access.lock().unwrap();
-        if let Some((t, exp)) = guard.as_ref() {
-            if Instant::now() + Duration::from_secs(60) < *exp {
-                return Ok(t.clone());
+        let _turn = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let (client, refresh, nr) = {
+                let a = self.access();
+                if a.ended {
+                    return Err(auth::REAUTH.into());
+                }
+                if let Some((t, _)) = a.token.as_ref().filter(|(_, until)| Instant::now() + Duration::from_secs(60) < *until) {
+                    return Ok(t.clone());
+                }
+                (a.client.clone(), a.refresh.clone(), a.nr)
+            };
+            let answer = auth::refresh_access(&client, &refresh);
+            let mut a = self.access();
+            // (unless someone has signed in again meanwhile)
+            if a.nr == nr {
+                a.ended = answer.as_ref().is_err_and(|e| e == auth::REAUTH);
+                let (t, secs) = answer?;
+                a.token = Some((t.clone(), Instant::now() + Duration::from_secs(secs)));
+                return Ok(t);
             }
         }
-        let (t, exp) = auth::refresh_access(&self.client, &self.refresh)?;
-        *guard = Some((t.clone(), Instant::now() + Duration::from_secs(exp)));
-        Ok(t)
     }
 
-    /// Runs a request with a bearer token, retrying once on 401.
     fn exec(&self, f: impl Fn(&str) -> HttpResult) -> Result<Value, String> {
-        for attempt in 0..2 {
+        self.exec_for("Google Calendar", f)
+    }
+
+    /// `who` is asked ("Google Calendar"), for errors.
+    fn exec_for(&self, who: &str, f: impl Fn(&str) -> HttpResult) -> Result<Value, String> {
+        let (text, _) = self.answer(who, f)?;
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| format!("Bad response: {e}"))
+    }
+
+    /// Runs a request with a bearer token, and again if the token was too old or Google was busy.
+    /// Gives what's in the answer, and the address in it ("Location").
+    fn answer(&self, who: &str, f: impl Fn(&str) -> HttpResult) -> Result<(String, Option<String>), String> {
+        let (mut new_token, mut busy) = (false, 0);
+        loop {
             let tok = self.token()?;
-            let mut resp = f(&format!("Bearer {tok}")).map_err(|e| format!("Network error: {e}"))?;
+            let mut resp = f(&format!("Bearer {tok}")).map_err(no_connection)?;
             let status = resp.status().as_u16();
-            let text = resp
-                .body_mut()
-                .with_config()
-                .limit(64 * 1024 * 1024)
-                .read_to_string()
-                .unwrap_or_default();
-            if status == 401 && attempt == 0 {
-                *self.access.lock().unwrap() = None;
+            // (an answer that breaks off in the middle is no answer: not "nothing there")
+            let text = resp.body_mut().with_config().limit(64 * 1024 * 1024).read_to_string().map_err(no_connection)?;
+            if status == 401 {
+                // too old, or taken back (another request may have got a new one meanwhile)
+                self.access().token.take_if(|(t, _)| *t == tok);
+                if !std::mem::replace(&mut new_token, true) {
+                    continue;
+                }
+            }
+            if is_busy(status, &text) && busy < 4 {
+                // 1, 2, 4, 8 seconds, and a bit (or everything that was turned down comes back at once)
+                let mut extra = [0u8];
+                let _ = getrandom::fill(&mut extra);
+                let second = if cfg!(test) { 4 } else { 1000 };
+                std::thread::sleep(Duration::from_millis((second << busy) + second * extra[0] as u64 / 500));
+                busy += 1;
                 continue;
             }
-            if status == 401 {
-                return Err(REAUTH.into());
-            }
             if status >= 400 {
-                let msg = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v["error"]["message"].as_str().map(String::from))
-                    .unwrap_or_else(|| text.chars().take(200).collect());
-                if status == 403 && (msg.contains("insufficient authentication scopes") || text.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
-                    return Err(NEED_SCOPE.into());
-                }
-                if status == 403 && (msg.contains("has not been used in project") || msg.contains("is disabled")) {
-                    return Err(format!("{API_OFF}{msg}"));
-                }
-                return Err(format!("Google Calendar error {status}: {msg}"));
+                return Err(error_text(who, status, &text));
             }
-            if text.trim().is_empty() {
-                return Ok(Value::Null);
-            }
-            return serde_json::from_str(&text).map_err(|e| format!("Bad response: {e}"));
+            let to = resp.headers().get("location").and_then(|h| h.to_str().ok()).map(String::from);
+            return Ok((text, to));
         }
-        unreachable!()
     }
 
     pub fn calendars(&self) -> Result<Vec<Calendar>, String> {
@@ -119,6 +238,8 @@ impl Api {
                     color: modern_calendar_color(it["backgroundColor"].as_str().unwrap_or("")),
                     primary: it["primary"].as_bool().unwrap_or(false),
                     writable: role == "owner" || role == "writer",
+                    owner: role == "owner",
+                    renamed: it["summaryOverride"].is_string(),
                     selected: it["selected"].as_bool().unwrap_or(false)
                         || it["primary"].as_bool().unwrap_or(false),
                     time_zone: it["timeZone"].as_str().map(String::from),
@@ -130,18 +251,16 @@ impl Api {
                 break;
             }
         }
-        // primary first, then own calendars, then the rest, alphabetically
-        out.sort_by(|a, b| {
-            b.primary
-                .cmp(&a.primary)
-                .then(b.writable.cmp(&a.writable))
-                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        if out.iter().any(|c| c.primary) {
+            out.push(birthdays::calendar());
+        }
+        crate::calendars::sort_calendars(&mut out);
         Ok(out)
     }
 
     fn list_events(&self, cal_id: &str, params: &[(&str, String)]) -> Result<Vec<Event>, String> {
-        let url = format!("{BASE}/calendars/{}/events", enc(cal_id));
+        let url = events_url(cal_id);
+        let only = (cal_id == BIRTHDAYS_CAL).then_some(BIRTHDAY);
         let mut out = vec![];
         let mut page: Option<String> = None;
         loop {
@@ -156,15 +275,16 @@ impl Api {
                 for (k, val) in params {
                     r = r.query(*k, val);
                 }
+                if let Some(t) = only {
+                    r = r.query("eventTypes", t);
+                }
                 if let Some(p) = &p {
                     r = r.query("pageToken", p);
                 }
                 r.call()
             })?;
             for it in v["items"].as_array().cloned().unwrap_or_default() {
-                if let Some(e) = parse_event(cal_id, it) {
-                    out.push(e);
-                }
+                out.extend(parse_event(cal_id, it).filter(|e| only.is_none() || e.birthday()));
             }
             page = v["nextPageToken"].as_str().map(String::from);
             if page.is_none() || out.len() > 10_000 {
@@ -187,12 +307,12 @@ impl Api {
 
     /// The raw JSON of an event (used for recurring series masters).
     pub fn get_raw(&self, cal_id: &str, ev_id: &str) -> Result<Value, String> {
-        let url = format!("{BASE}/calendars/{}/events/{}", enc(cal_id), enc(ev_id));
+        let url = format!("{}/{}", events_url(cal_id), enc(ev_id));
         self.exec(|auth| agent().get(&url).header("Authorization", auth).call())
     }
 
     pub fn insert(&self, cal_id: &str, body: &Value) -> Result<Event, String> {
-        let url = format!("{BASE}/calendars/{}/events", enc(cal_id));
+        let url = events_url(cal_id);
         let v = self.exec(|auth| {
             agent()
                 .post(&url)
@@ -202,11 +322,11 @@ impl Api {
                 .query("sendUpdates", "all")
                 .send_json(body)
         })?;
-        parse_event(cal_id, v).ok_or_else(|| "Could not read created event".into())
+        parse_event(cal_id, v).ok_or_else(|| "Couldn't read the new event".into())
     }
 
     pub fn patch(&self, cal_id: &str, ev_id: &str, body: &Value) -> Result<Event, String> {
-        let url = format!("{BASE}/calendars/{}/events/{}", enc(cal_id), enc(ev_id));
+        let url = format!("{}/{}", events_url(cal_id), enc(ev_id));
         let v = self.exec(|auth| {
             agent()
                 .patch(&url)
@@ -216,11 +336,11 @@ impl Api {
                 .query("sendUpdates", "all")
                 .send_json(body)
         })?;
-        parse_event(cal_id, v).ok_or_else(|| "Could not read updated event".into())
+        parse_event(cal_id, v).ok_or_else(|| "Couldn't read the changed event".into())
     }
 
     pub fn delete(&self, cal_id: &str, ev_id: &str) -> Result<(), String> {
-        let url = format!("{BASE}/calendars/{}/events/{}", enc(cal_id), enc(ev_id));
+        let url = format!("{}/{}", events_url(cal_id), enc(ev_id));
         match self.exec(|auth| {
             agent()
                 .delete(&url)
@@ -230,7 +350,7 @@ impl Api {
         }) {
             Ok(_) => Ok(()),
             // already gone
-            Err(e) if e.contains(" 410:") || e.contains(" 404:") => Ok(()),
+            Err(e) if matches!(status_of(&e), 404 | 410) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -241,20 +361,14 @@ impl Api {
         match self.patch(&ev.cal_id, &ev.id, &json!({ "status": "confirmed" })) {
             Ok(e) => Ok(e),
             // (it may have arrived: a copy would be one too many)
-            Err(e) if e.starts_with("Network error") => Err(e),
-            Err(_) => {
-                let mut body = event_body(ev);
-                if ev.planned {
-                    body["extendedProperties"] = json!({ "private": { crate::planner::TAG: "1" } });
-                }
-                self.insert(&ev.cal_id, &body)
-            }
+            Err(e) if can_wait(&e) => Err(e),
+            Err(_) => self.insert(&ev.cal_id, &event_body(ev)),
         }
     }
 
     /// Moves an event to another calendar. Returns the moved event.
     pub fn move_to(&self, cal_id: &str, ev_id: &str, dest: &str) -> Result<Event, String> {
-        let url = format!("{BASE}/calendars/{}/events/{}/move", enc(cal_id), enc(ev_id));
+        let url = format!("{}/{}/move", events_url(cal_id), enc(ev_id));
         let v = self.exec(|auth| {
             agent()
                 .post(&url)
@@ -262,7 +376,7 @@ impl Api {
                 .query("destination", dest)
                 .send_empty()
         })?;
-        parse_event(dest, v).ok_or_else(|| "Could not read moved event".into())
+        parse_event(dest, v).ok_or_else(|| "Couldn't read the moved event".into())
     }
 
     pub fn set_calendar_color(&self, cal_id: &str, rgb: [u8; 3]) -> Result<(), String> {
@@ -292,7 +406,7 @@ impl Api {
 
     pub fn task_lists(&self) -> Result<Vec<TaskList>, String> {
         let url = format!("{TASKS}/users/@me/lists");
-        let v = self.exec(|auth| agent().get(&url).header("Authorization", auth).query("maxResults", "100").call())?;
+        let v = self.exec_for("Google Tasks", |auth| agent().get(&url).header("Authorization", auth).query("maxResults", "100").call())?;
         Ok(v["items"]
             .as_array()
             .map(|a| {
@@ -306,36 +420,68 @@ impl Api {
             .unwrap_or_default())
     }
 
-    pub fn tasks(&self, list: &str) -> Result<Vec<GTask>, String> {
-        let url = format!("{TASKS}/lists/{}/tasks", enc(list));
-        let mut out = vec![];
-        let mut page: Option<String> = None;
-        loop {
-            let p = page.clone();
-            let v = self.exec(|auth| {
-                let mut r = agent()
-                    .get(&url)
-                    .header("Authorization", auth)
-                    .query("maxResults", "100")
-                    .query("showCompleted", "true")
-                    .query("showHidden", "true");
-                if let Some(p) = &p {
-                    r = r.query("pageToken", p);
-                }
-                r.call()
-            })?;
-            for t in v["items"].as_array().cloned().unwrap_or_default() {
-                if t["deleted"].as_bool() == Some(true) {
-                    continue;
-                }
-                out.push(parse_task(list, &t));
+    /// Every list and what's in it.
+    pub fn all_tasks(&self) -> Result<(Vec<TaskList>, Vec<GTask>), String> {
+        let (mut lists, mut tasks) = (self.task_lists()?, vec![]);
+        let mut gone = vec![];
+        for l in &lists {
+            match self.tasks(&l.id) {
+                Ok(t) => tasks.extend(t),
+                // (deleted just now)
+                Err(e) if status_of(&e) == 404 => gone.push(l.id.clone()),
+                Err(e) => return Err(e),
             }
-            page = v["nextPageToken"].as_str().map(String::from);
-            if page.is_none() || out.len() > 5000 {
-                break;
+        }
+        lists.retain(|l| !gone.contains(&l.id));
+        Ok((lists, tasks))
+    }
+
+    /// The tasks of a list. Of a long one: what's open, and what was completed in the last year.
+    pub fn tasks(&self, list: &str) -> Result<Vec<GTask>, String> {
+        let page = |show: &[(&str, String)], page: Option<&str>| self.task_page(list, show, page);
+        let (first, more) = page(&[("showCompleted", "true".into()), ("showHidden", "true".into())], None)?;
+        if more.is_none() {
+            return Ok(first);
+        }
+        // (it could go on for years, a hundred at a time)
+        let since = (Utc::now() - chrono::Duration::days(400)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let open = vec![("showCompleted", "false".to_string())];
+        let done = vec![("showCompleted", "true".to_string()), ("showHidden", "true".to_string()), ("completedMin", since)];
+        let mut out: Vec<GTask> = vec![];
+        for show in [open, done] {
+            let mut next: Option<String> = None;
+            for _ in 0..100 {
+                let (tasks, more) = page(&show, next.as_deref())?;
+                for t in tasks {
+                    if !out.iter().any(|x| x.id == t.id) {
+                        out.push(t);
+                    }
+                }
+                next = more;
+                if next.is_none() {
+                    break;
+                }
             }
         }
         Ok(out)
+    }
+
+    /// Up to a hundred tasks, and where the next ones are.
+    fn task_page(&self, list: &str, show: &[(&str, String)], page: Option<&str>) -> Result<(Vec<GTask>, Option<String>), String> {
+        let url = format!("{TASKS}/lists/{}/tasks", enc(list));
+        let v = self.exec_for("Google Tasks", |auth| {
+            let mut r = agent().get(&url).header("Authorization", auth).query("maxResults", "100");
+            for (k, val) in show {
+                r = r.query(*k, val);
+            }
+            if let Some(p) = page {
+                r = r.query("pageToken", p);
+            }
+            r.call()
+        })?;
+        let all = v["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let tasks = all.iter().filter(|t| t["deleted"].as_bool() != Some(true)).map(|t| parse_task(list, t)).collect();
+        Ok((tasks, v["nextPageToken"].as_str().map(String::from)))
     }
 
     pub fn insert_task(&self, list: &str, title: &str, notes: &str, due: Option<NaiveDate>) -> Result<GTask, String> {
@@ -344,21 +490,23 @@ impl Api {
         if let Some(d) = due {
             body["due"] = json!(due_json(d));
         }
-        let v = self.exec(|auth| agent().post(&url).header("Authorization", auth).send_json(&body))?;
-        Ok(parse_task(list, &v))
+        let v = self.exec_for("Google Tasks", |auth| agent().post(&url).header("Authorization", auth).send_json(&body))?;
+        // ("@default" has a real name, too: ".../lists/<it>/tasks/...")
+        let real = v["selfLink"].as_str().and_then(|l| l.split("/lists/").nth(1)?.split('/').next()).unwrap_or(list);
+        Ok(parse_task(real, &v))
     }
 
     pub fn patch_task(&self, list: &str, id: &str, body: &Value) -> Result<GTask, String> {
         let url = format!("{TASKS}/lists/{}/tasks/{}", enc(list), enc(id));
-        let v = self.exec(|auth| agent().patch(&url).header("Authorization", auth).send_json(body))?;
+        let v = self.exec_for("Google Tasks", |auth| agent().patch(&url).header("Authorization", auth).send_json(body))?;
         Ok(parse_task(list, &v))
     }
 
     pub fn delete_task(&self, list: &str, id: &str) -> Result<(), String> {
         let url = format!("{TASKS}/lists/{}/tasks/{}", enc(list), enc(id));
-        match self.exec(|auth| agent().delete(&url).header("Authorization", auth).call()) {
+        match self.exec_for("Google Tasks", |auth| agent().delete(&url).header("Authorization", auth).call()) {
             Ok(_) => Ok(()),
-            Err(e) if e.contains(" 404:") || e.contains(" 410:") => Ok(()),
+            Err(e) if matches!(status_of(&e), 404 | 410) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -368,39 +516,30 @@ impl Api {
     /// Uploads a local file to the user's Google Drive and returns it as an event attachment.
     pub fn upload_to_drive(&self, path: &std::path::Path) -> Result<Attachment, String> {
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-        let bytes = std::fs::read(path).map_err(|e| format!("Could not read {name}: {e}"))?;
+        let file = std::fs::File::open(path).map_err(|e| format!("Couldn't read {name}: {e}"))?;
         let mime = mime_for(&name);
-        let tok = self.token()?;
-        let auth = format!("Bearer {tok}");
-        let mut r = agent()
-            .post("https://www.googleapis.com/upload/drive/v3/files")
-            .header("Authorization", &auth)
-            .header("X-Upload-Content-Type", mime)
-            .query("uploadType", "resumable")
-            .query("fields", "id,name,mimeType,webViewLink,iconLink")
-            .send_json(json!({ "name": name }))
-            .map_err(|e| format!("Network error: {e}"))?;
-        if r.status().as_u16() >= 400 {
-            let text = r.body_mut().read_to_string().unwrap_or_default();
-            return Err(upload_error(r.status().as_u16(), &text));
-        }
-        let location = r
-            .headers()
-            .get("location")
-            .and_then(|h| h.to_str().ok())
-            .ok_or("Google Drive didn't accept the upload")?
-            .to_string();
-        let mut r = agent()
-            .put(&location)
-            .header("Authorization", &auth)
-            .header("Content-Type", mime)
-            .send(&bytes[..])
-            .map_err(|e| format!("Network error: {e}"))?;
-        let text = r.body_mut().read_to_string().unwrap_or_default();
-        if r.status().as_u16() >= 400 {
-            return Err(upload_error(r.status().as_u16(), &text));
-        }
-        let v: Value = serde_json::from_str(&text).map_err(|e| format!("Bad response: {e}"))?;
+        let (_, to) = self.answer("Google Drive", |auth| {
+            agent()
+                .post(format!("{UPLOAD}"))
+                .header("Authorization", auth)
+                .header("X-Upload-Content-Type", mime)
+                .query("uploadType", "resumable")
+                .query("fields", "id,name,mimeType,webViewLink,iconLink")
+                .send_json(json!({ "name": name }))
+        })?;
+        let to = to.ok_or("Google Drive didn't accept the upload")?;
+        let v = self.exec_for("Google Drive", |auth| {
+            let mut all = &file; // (it isn't read at once: it can be a big one)
+            all.rewind()?;
+            agent()
+                .put(&to)
+                .config()
+                .timeout_global(Some(UPLOAD_TIME)) // (a big file on a slow line)
+                .build()
+                .header("Authorization", auth)
+                .header("Content-Type", mime)
+                .send(all)
+        })?;
         Ok(Attachment {
             title: v["name"].as_str().unwrap_or(&name).to_string(),
             url: v["webViewLink"].as_str().unwrap_or_default().to_string(),
@@ -410,26 +549,101 @@ impl Api {
         })
     }
 
-    /// Adds someone else's (or a public) calendar to your list by its ID.
-    pub fn subscribe(&self, cal_id: &str) -> Result<(), String> {
+    /// Adds a calendar to your list: a public one, one that's shared with you, or one that was there
+    /// before (it looks as it did then).
+    pub fn subscribe(&self, c: &Calendar) -> Result<(), String> {
         let url = format!("{BASE}/users/me/calendarList");
-        let body = json!({ "id": cal_id.trim() });
-        self.exec(|auth| agent().post(&url).header("Authorization", auth).send_json(&body)).map(|_| ())
+        let mut body = json!({ "id": c.id, "selected": true });
+        if c.renamed {
+            body["summaryOverride"] = json!(c.name);
+        }
+        if !c.default_reminders.is_empty() {
+            body["defaultReminders"] = reminders_json(false, &c.default_reminders)["overrides"].clone();
+        }
+        if c.color != [0; 3] {
+            body["backgroundColor"] = json!(format!("#{:02x}{:02x}{:02x}", c.color[0], c.color[1], c.color[2]));
+            body["foregroundColor"] = json!("#ffffff");
+        }
+        match self.exec(|auth| agent().post(&url).header("Authorization", auth).query("colorRgbFormat", "true").send_json(&body)) {
+            Err(e) if status_of(&e) != 409 => Err(e), // (409: it's there already)
+            _ => Ok(()),
+        }
     }
-}
 
-fn upload_error(status: u16, text: &str) -> String {
-    let msg = serde_json::from_str::<Value>(text)
-        .ok()
-        .and_then(|v| v["error"]["message"].as_str().map(String::from))
-        .unwrap_or_else(|| text.chars().take(200).collect());
-    if status == 403 && (msg.contains("insufficient") || text.contains("SCOPE_INSUFFICIENT")) {
-        return NEED_SCOPE.into();
+    /// Takes a calendar off your list. (It stays where it is, and can be added again.)
+    pub fn unsubscribe(&self, cal_id: &str) -> Result<(), String> {
+        let url = format!("{BASE}/users/me/calendarList/{}", enc(cal_id));
+        self.gone(self.exec(|auth| agent().delete(&url).header("Authorization", auth).call()))
     }
-    if status == 403 && (msg.contains("has not been used in project") || msg.contains("is disabled")) {
-        return format!("{API_OFF}{msg}");
+
+    /// Deletes a calendar you own, with everything in it, for everyone.
+    pub fn delete_calendar(&self, cal_id: &str) -> Result<(), String> {
+        let url = format!("{BASE}/calendars/{}", enc(cal_id));
+        self.gone(self.exec(|auth| agent().delete(&url).header("Authorization", auth).call()))
     }
-    format!("Upload failed ({status}): {msg}")
+
+    fn gone(&self, r: Result<Value, String>) -> Result<(), String> {
+        match r {
+            Err(e) if !matches!(status_of(&e), 404 | 410) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Gives a calendar another name: for everyone if it's yours (`own`), otherwise just in your
+    /// list. (`renamed`: it has a name in your list already, which goes before the other one.)
+    pub fn rename_calendar(&self, cal_id: &str, name: &str, own: bool, renamed: bool) -> Result<(), String> {
+        let patch = |what: &str, body: Value| {
+            let url = format!("{BASE}/{what}/{}", enc(cal_id));
+            self.exec(|auth| agent().patch(&url).header("Authorization", auth).send_json(&body)).map(|_| ())
+        };
+        if own {
+            patch("calendars", json!({ "summary": name }))?;
+        }
+        if !own || renamed {
+            patch("users/me/calendarList", json!({ "summaryOverride": name }))?;
+        }
+        Ok(())
+    }
+
+    /// The notifications events in a calendar have unless they have their own.
+    pub fn set_default_reminders(&self, cal_id: &str, list: &[Reminder]) -> Result<(), String> {
+        let url = format!("{BASE}/users/me/calendarList/{}", enc(cal_id));
+        let body = json!({ "defaultReminders": reminders_json(false, list)["overrides"] });
+        self.exec(|auth| agent().patch(&url).header("Authorization", auth).send_json(&body)).map(|_| ())
+    }
+
+    /// Adds an event from elsewhere, and gives its id. If it's in the calendar already (the same
+    /// `iCalUID`) that one is replaced, so there's never a second one.
+    pub fn import(&self, cal_id: &str, body: &Value) -> Result<String, String> {
+        let url = format!("{}/import", events_url(cal_id));
+        let v = self.exec(|auth| agent().post(&url).header("Authorization", auth).send_json(body))?;
+        v["id"].as_str().map(String::from).ok_or_else(|| "Bad response: no id".into())
+    }
+
+    /// The ids of the events in a calendar, by what they're called everywhere (`iCalUID`).
+    pub fn uids(&self, cal_id: &str) -> Result<HashMap<String, String>, String> {
+        let url = events_url(cal_id);
+        let mut out = HashMap::new();
+        let mut page: Option<String> = None;
+        loop {
+            let v = self.exec(|auth| {
+                let r = agent().get(&url).header("Authorization", auth).query("maxResults", "2500").query("fields", "nextPageToken,items(id,iCalUID,recurringEventId)");
+                match &page {
+                    Some(p) => r.query("pageToken", p).call(),
+                    None => r.call(),
+                }
+            })?;
+            for it in v["items"].as_array().into_iter().flatten().filter(|x| x["recurringEventId"].is_null()) {
+                if let (Some(id), Some(uid)) = (it["id"].as_str(), it["iCalUID"].as_str()) {
+                    out.insert(uid.to_string(), id.to_string());
+                }
+            }
+            page = v["nextPageToken"].as_str().map(String::from);
+            if page.is_none() {
+                return Ok(out);
+            }
+        }
+    }
 }
 
 fn mime_for(name: &str) -> &'static str {
@@ -453,6 +667,12 @@ fn mime_for(name: &str) -> &'static str {
         "mp4" => "video/mp4",
         _ => "application/octet-stream",
     }
+}
+
+/// Where a calendar's events are. (Birthdays are in the main one.)
+fn events_url(cal_id: &str) -> String {
+    let cal = if cal_id == BIRTHDAYS_CAL { "primary".into() } else { enc(cal_id) };
+    format!("{BASE}/calendars/{cal}/events")
 }
 
 pub fn due_json(d: NaiveDate) -> String {
@@ -508,12 +728,17 @@ pub fn parse_reminders(v: &Value) -> Vec<Reminder> {
 struct RawTime {
     date: Option<String>,
     date_time: Option<String>,
+    time_zone: Option<String>,
 }
 
 fn parse_time(t: &RawTime) -> Option<(DateTime<Local>, bool)> {
     if let Some(dt) = &t.date_time {
-        let p = DateTime::parse_from_rfc3339(dt).ok()?;
-        return Some((p.with_timezone(&Local), false));
+        let at = match DateTime::parse_from_rfc3339(dt) {
+            Ok(t) => t.to_utc(),
+            // (from a calendar file: what clocks in that time zone show)
+            Err(_) => Place::of(t.time_zone.as_deref()).moment(NaiveDateTime::parse_from_str(dt, "%Y-%m-%dT%H:%M:%S").ok()?),
+        };
+        return Some((at.with_timezone(&Local), false));
     }
     let d = NaiveDate::parse_from_str(t.date.as_deref()?, "%Y-%m-%d").ok()?;
     Some((crate::model::local_midnight(d), true))
@@ -525,6 +750,29 @@ pub fn parse_time_value(v: &Value) -> Option<(DateTime<Local>, bool)> {
     parse_time(&t)
 }
 
+pub fn parse_attendees(v: &Value) -> Vec<Attendee> {
+    let one = |x: &Value| Attendee {
+        email: x["email"].as_str().unwrap_or_default().to_string(),
+        name: x["displayName"].as_str().map(String::from),
+        status: x["responseStatus"].as_str().unwrap_or("needsAction").to_string(),
+        is_self: x["self"].as_bool().unwrap_or(false),
+        organizer: x["organizer"].as_bool().unwrap_or(false),
+        optional: x["optional"].as_bool().unwrap_or(false),
+    };
+    v.as_array().map(|a| a.iter().map(one).collect()).unwrap_or_default()
+}
+
+pub fn parse_attachments(v: &Value) -> Vec<Attachment> {
+    let one = |x: &Value| Attachment {
+        title: x["title"].as_str().unwrap_or("Attachment").to_string(),
+        url: x["fileUrl"].as_str().unwrap_or_default().to_string(),
+        mime: x["mimeType"].as_str().unwrap_or_default().to_string(),
+        file_id: x["fileId"].as_str().map(String::from),
+        icon: x["iconLink"].as_str().map(String::from),
+    };
+    v.as_array().map(|a| a.iter().map(one).collect()).unwrap_or_default()
+}
+
 pub fn parse_event(cal_id: &str, v: Value) -> Option<Event> {
     if v["status"].as_str() == Some("cancelled") {
         return None;
@@ -532,21 +780,6 @@ pub fn parse_event(cal_id: &str, v: Value) -> Option<Event> {
     let (s, all_day) = parse_time_value(&v["start"])?;
     let (e, _) = parse_time_value(&v["end"]).unwrap_or((s, all_day));
     let s_str = |k: &str| v[k].as_str().map(String::from);
-    let attendees = v["attendees"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|x| Attendee {
-                    email: x["email"].as_str().unwrap_or_default().to_string(),
-                    name: x["displayName"].as_str().map(String::from),
-                    status: x["responseStatus"].as_str().unwrap_or("needsAction").to_string(),
-                    is_self: x["self"].as_bool().unwrap_or(false),
-                    organizer: x["organizer"].as_bool().unwrap_or(false),
-                    optional: x["optional"].as_bool().unwrap_or(false),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let meet = s_str("hangoutLink").or_else(|| {
         v["conferenceData"]["entryPoints"]
             .as_array()?
@@ -555,7 +788,7 @@ pub fn parse_event(cal_id: &str, v: Value) -> Option<Event> {
             .as_str()
             .map(String::from)
     });
-    Some(Event {
+    let mut ev = Event {
         id: s_str("id")?,
         cal_id: cal_id.to_string(),
         title: s_str("summary").unwrap_or_default(),
@@ -569,7 +802,7 @@ pub fn parse_event(cal_id: &str, v: Value) -> Option<Event> {
         end: e,
         recurring_event_id: s_str("recurringEventId"),
         orig_start: parse_time_value(&v["originalStartTime"]).map(|x| x.0),
-        attendees,
+        attendees: parse_attendees(&v["attendees"]),
         organizer: v["organizer"]["displayName"]
             .as_str()
             .or(v["organizer"]["email"].as_str())
@@ -583,22 +816,15 @@ pub fn parse_event(cal_id: &str, v: Value) -> Option<Event> {
         guests_can_invite: v["guestsCanInviteOthers"].as_bool().unwrap_or(true),
         guests_can_see: v["guestsCanSeeOtherGuests"].as_bool().unwrap_or(true),
         event_type: s_str("eventType").unwrap_or_else(|| "default".into()),
-        attachments: v["attachments"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|x| Attachment {
-                        title: x["title"].as_str().unwrap_or("Attachment").to_string(),
-                        url: x["fileUrl"].as_str().unwrap_or_default().to_string(),
-                        mime: x["mimeType"].as_str().unwrap_or_default().to_string(),
-                        file_id: x["fileId"].as_str().map(String::from),
-                        icon: x["iconLink"].as_str().map(String::from),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        attachments: parse_attachments(&v["attachments"]),
         planned: v["extendedProperties"]["private"][crate::planner::TAG].as_str() == Some("1"),
-    })
+        notify_end: v["extendedProperties"]["private"][remind::AT_END].as_str() == Some("1"),
+        contact: birthdays::whose(&v["birthdayProperties"]),
+    };
+    if ev.birthday() {
+        birthdays::on_the_day(&mut ev);
+    }
+    Some(ev)
 }
 
 /// JSON for an event's start/end. Clears the other field so PATCH can switch all-day <-> timed.
@@ -634,6 +860,10 @@ pub fn event_body(ev: &Event) -> Value {
     if let Some(c) = &ev.color_id {
         b["colorId"] = json!(c);
     }
+    let props = remind::private_props(ev);
+    if !props.is_empty() {
+        b["extendedProperties"] = json!({ "private": props });
+    }
     if !ev.attachments.is_empty() {
         b["attachments"] = attachments_json(&ev.attachments);
     }
@@ -644,6 +874,11 @@ pub fn event_body(ev: &Event) -> Value {
             .map(|a| json!({ "email": a.email, "optional": a.optional }))
             .collect::<Vec<_>>());
     }
+    for (name, may, usual) in [("guestsCanModify", ev.guests_can_modify, false), ("guestsCanInviteOthers", ev.guests_can_invite, true), ("guestsCanSeeOtherGuests", ev.guests_can_see, true)] {
+        if may != usual {
+            b[name] = json!(may);
+        }
+    }
     b
 }
 
@@ -653,8 +888,26 @@ pub fn reminders_json(use_default: bool, list: &[Reminder]) -> Value {
     } else {
         json!({
             "useDefault": false,
-            "overrides": list.iter().map(|r| json!({ "method": r.method, "minutes": r.minutes })).collect::<Vec<_>>(),
+            // (it has nothing for later than the start, see `birthdays::on_the_day`)
+            "overrides": list.iter().filter(|r| r.minutes >= 0).map(|r| json!({ "method": r.method, "minutes": r.minutes })).collect::<Vec<_>>(),
         })
+    }
+}
+
+/// Changes an event the way Google does when it's patched: private properties one by one (null
+/// takes one away), everything else as a whole.
+pub fn merge_event(ev: &mut Value, change: &Value) {
+    for (k, v) in change.as_object().into_iter().flatten() {
+        if k != "extendedProperties" {
+            ev[k] = v.clone();
+            continue;
+        }
+        for (p, x) in v["private"].as_object().into_iter().flatten() {
+            ev[k]["private"][p] = x.clone();
+            if let (true, Some(o)) = (x.is_null(), ev[k]["private"].as_object_mut()) {
+                o.remove(p);
+            }
+        }
     }
 }
 
@@ -692,6 +945,50 @@ mod tests {
 
         let cancelled = serde_json::json!({"id": "z", "status": "cancelled", "start": {"date": "2026-12-10"}, "end": {"date": "2026-12-11"}});
         assert!(parse_event("cal", cancelled).is_none());
+    }
+
+    #[test]
+    fn notifying_at_the_end_is_a_private_property() {
+        let json = |private: Value| json!({ "id": "a", "start": {"dateTime": "2026-12-07T09:30:00+02:00"}, "end": {"dateTime": "2026-12-07T10:00:00+02:00"}, "extendedProperties": { "private": private } });
+        let mut e = parse_event("cal", json(json!({ "notifyAtEnd": "1", "dayplanner": "1" }))).unwrap();
+        assert!(e.notify_end && e.planned);
+        // a copy of the event has it too
+        assert_eq!(event_body(&e)["extendedProperties"], json!({ "private": { "notifyAtEnd": "1", "dayplanner": "1" } }));
+        e.planned = false;
+        assert_eq!(event_body(&e)["extendedProperties"], json!({ "private": { "notifyAtEnd": "1" } }));
+        e.notify_end = false;
+        assert!(event_body(&e).get("extendedProperties").is_none());
+        assert!(!parse_event("cal", json(json!({ "notifyAtEnd": "0" }))).unwrap().notify_end);
+    }
+
+    #[test]
+    fn a_change_leaves_other_private_properties() {
+        let mut ev = json!({ "summary": "a", "location": "b", "extendedProperties": { "private": { "dayplanner": "1", "other": "x" }, "shared": { "s": "y" } } });
+        merge_event(&mut ev, &json!({ "summary": "c", "extendedProperties": { "private": { "notifyAtEnd": "1" } } }));
+        assert_eq!(ev, json!({ "summary": "c", "location": "b", "extendedProperties": { "private": { "dayplanner": "1", "other": "x", "notifyAtEnd": "1" }, "shared": { "s": "y" } } }));
+        merge_event(&mut ev, &json!({ "extendedProperties": { "private": { "notifyAtEnd": null } } }));
+        assert_eq!(ev["extendedProperties"]["private"], json!({ "dayplanner": "1", "other": "x" }));
+        // it had none yet
+        let mut ev = json!({ "summary": "a" });
+        merge_event(&mut ev, &json!({ "extendedProperties": { "private": { "notifyAtEnd": "1" } } }));
+        assert_eq!(ev["extendedProperties"], json!({ "private": { "notifyAtEnd": "1" } }));
+    }
+
+    #[test]
+    fn errors_say_what_happened() {
+        let e = error_text("Google Tasks", 404, r#"{"error":{"code":404,"message":"Task not found."}}"#);
+        assert_eq!((e.as_str(), status_of(&e)), ("Google Tasks error 404: Task not found.", 404));
+        assert_eq!(error_text("Google Calendar", 403, r#"{"error":{"message":"Request had insufficient authentication scopes."}}"#), NEED_SCOPE);
+        assert!(error_text("Google Drive", 403, r#"{"error":{"message":"Google Drive API has not been used in project 12 before or it is disabled."}}"#).starts_with(API_OFF));
+        assert_eq!(status_of(&error_text("Google Calendar", 502, "<html>Bad gateway</html>")), 502);
+        for other in ["Network error: dns error 404", "", "Something error 40", "Bad response: x"] {
+            assert_eq!(status_of(other), 0, "{other}");
+        }
+        assert!(is_busy(503, "") && is_busy(403, r#"{"error":{"errors":[{"reason":"rateLimitExceeded"}],"message":"Rate Limit Exceeded"}}"#));
+        assert!(!is_busy(403, r#"{"error":{"message":"Forbidden"}}"#) && !is_busy(404, "") && !is_busy(200, "") && !is_busy(0, ""));
+        assert!(passes("Google Calendar error 503: Backend Error") && passes(&format!("{NO_CONNECTION}: dns")) && passes("Google Tasks error 403: Rate Limit Exceeded"));
+        assert!(!passes("Google Calendar error 404: Not Found") && !passes(auth::REAUTH) && !passes(NEED_SCOPE));
+        assert!(!is_busy(403, r#"{"error":{"errors":[{"reason":"quotaExceeded"}],"message":"Calendar usage limits exceeded."}}"#), "that takes hours");
     }
 
     #[test]

@@ -45,8 +45,15 @@ pub fn pop_in(ctx: &Context, layer: LayerId, rect: Rect, t: f32, dy: f32) {
 
 /// One call for a dialog or popup shown this frame: `key` names it, `dy` is how far it slides.
 pub fn pop(ctx: &Context, key: &str, layer: LayerId, rect: Rect, dy: f32) {
-    let t = appear(ctx, Id::unique(key));
+    let id = Id::unique(key);
+    let t = appear(ctx, id);
     pop_in(ctx, layer, rect, t, dy);
+    // (when something unfolds in it, it takes a few frames to grow and find its place)
+    let place = id.with("place");
+    if ctx.data(|d| d.get_temp(place)) != Some(rect) {
+        ctx.data_mut(|d| d.insert_temp(place, rect));
+        ctx.request_repaint();
+    }
 }
 
 /// Eased 0→1 progress since `value` (of the thing called `id`) last changed. 1 at first.

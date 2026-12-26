@@ -4,18 +4,19 @@
 use crate::app::{Modal, Msg};
 use crate::backend::{App as _, Closed};
 use crate::model::*;
-use crate::planner::{Activity, Often, PlanSettings, Remind, When, sample_acts};
-use crate::planui::{NOW, PlanUi, midnight};
+use crate::planner::{Activity, Often, PlanSettings, When, sample_acts};
+use crate::planui::{PlanUi, midnight};
+use crate::remind::Notify;
 use crate::theme::icon;
 use crate::uitest::Rig;
-use chrono::{Datelike, Duration, Local, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 use egui::{CursorIcon, Key, Pos2, Rect, pos2, vec2};
 use std::time::{Duration as StdDuration, Instant};
 
 const CAL: &str = "me@example.com";
 
 fn today() -> NaiveDate {
-    Local::now().date_naive()
+    right_now().date_naive()
 }
 
 /// Opens the planner at `hour` o'clock today, with these settings.
@@ -426,12 +427,84 @@ fn more_settings() {
     assert!(!planner(&r).cfg.tasks);
     r.click("Replace what I planned before");
     assert!(!planner(&r).cfg.replace);
-    let now = planner(&r).cfg.remind;
-    r.click(now.label());
-    r.click(Remind::None.label());
-    assert_eq!(planner(&r).cfg.remind, Remind::None);
+    assert!(r.has("Notify me"));
     r.click("More settings");
     assert!(!r.has("Notify me"));
+}
+
+/// What the planned events notify about: minutes before (or the calendar's default ones), and
+/// whether they do at the end. They all have the same.
+#[track_caller]
+fn notifying(r: &Rig) -> (bool, Vec<i64>, bool) {
+    let of = |e: &Event| (e.use_default_reminders, e.reminders.iter().map(|r| r.minutes).collect(), e.notify_end);
+    let mut v: Vec<_> = r.app.buckets.values().flatten().filter(|e| e.planned).map(of).collect();
+    v.dedup();
+    assert_eq!(v.len(), 1, "{v:?}");
+    v.remove(0)
+}
+
+#[test]
+fn notify_me() {
+    let mut r = clean(1, acts());
+    let open_more = |r: &mut Rig| {
+        r.app.open_planner();
+        r.settle();
+        scroll_left(r, -3000.0);
+        if !r.has("Notify me") {
+            r.click("More settings");
+            scroll_left(r, -3000.0);
+        }
+    };
+    let all = plan(&r);
+    r.ctrl(Key::Enter);
+    assert_eq!(notifying(&r), (false, vec![0], false));
+    open_more(&mut r);
+    assert!(r.has("Already in your calendar"));
+    // when each starts and ends: the plan is the same, the events aren't
+    r.click("When each ends");
+    assert_eq!(planner(&r).cfg.notify, Notify { start: true, end: true, ..Default::default() });
+    assert_eq!(plan(&r), all);
+    assert!(r.has("Replaces 4 you planned before") && r.has("Update calendar"));
+    // not updated, and the app was closed: the next time it's still to do
+    r.key(Key::Escape);
+    let saved = serde_json::to_string(&planner(&r).cfg).unwrap();
+    r.app.planner = Some(PlanUi::new(serde_json::from_str(&saved).unwrap(), today()));
+    open_more(&mut r);
+    assert_eq!(plan(&r), all);
+    assert!(r.has("Update calendar"));
+    r.ctrl(Key::Enter);
+    assert_eq!((notifying(&r), planned(&r)), ((false, vec![0], true), all.clone()));
+    // with the calendar's default ones
+    open_more(&mut r);
+    assert!(r.has("Already in your calendar"));
+    r.click("Calendar default: 10 minutes before");
+    r.ctrl(Key::Enter);
+    assert_eq!(notifying(&r), (false, vec![10, 0], true));
+    // only those, and at the end: they stay the calendar's
+    open_more(&mut r);
+    assert!(r.has("Already in your calendar"));
+    r.click("When each starts");
+    r.ctrl(Key::Enter);
+    assert_eq!(notifying(&r), (true, vec![], true));
+    // another time
+    open_more(&mut r);
+    r.click("Add another");
+    scroll_left(&mut r, -3000.0);
+    assert_eq!(planner(&r).cfg.notify.more[0].minutes, 30, "(10 is there already)");
+    on_line(&mut r, "before", icon::CLOSE);
+    assert!(planner(&r).cfg.notify.more.is_empty() && r.has("Already in your calendar"));
+    // none at all
+    r.click("Calendar default: 10 minutes before");
+    r.click("When each ends");
+    r.ctrl(Key::Enter);
+    assert_eq!(notifying(&r), (false, vec![], false));
+    // Undo: the ones before that are back, and the window knows it
+    r.click("Undo");
+    assert_eq!(notifying(&r), (true, vec![], true));
+    open_more(&mut r);
+    assert!(planner(&r).cfg.notify == Notify::default() && r.has("Update calendar"));
+    r.ctrl(Key::Enter);
+    assert_eq!((notifying(&r), planned(&r)), ((false, vec![], false), all));
 }
 
 // ---------------------------------------------------------------------------
@@ -880,6 +953,7 @@ fn a_failed_add_is_taken_back() {
 fn says_that_it_is_adding_until_it_is_done() {
     let mut r = clean(1, acts());
     // (the demo adds it at once: pretend that Google takes its time)
+    let say = r.on_its_way(CAL);
     r.app.plan_cal = Some(CAL.into());
     r.app.notify_busy("Adding 4 events…".into());
     let long_ago = Instant::now() - StdDuration::from_secs(20);
@@ -889,8 +963,8 @@ fn says_that_it_is_adding_until_it_is_done() {
     // (not twice)
     r.ctrl(Key::Enter);
     assert!(planned(&r).is_empty());
-    r.app.on_plan_added(CAL.into(), vec!["a".into(); 4], vec![], Ok(()));
-    r.frames(3);
+    say.send(Msg::PlanAdded { cal: CAL.into(), added: vec!["a".into(); 4], removed: vec![], result: Ok(()) }).unwrap();
+    r.arrived();
     assert!(r.has("Added 4 events") && !r.has("Adding 4 events…"));
     // the others go away by themselves
     r.app.toast.as_mut().unwrap().at = long_ago;
@@ -906,12 +980,17 @@ fn closing_waits_for_what_is_on_its_way() {
     assert_eq!(after(&mut r, 0), Closed::Exit);
     // a plan is on its way
     let send = |r: &mut Rig, result| {
+        let say = r.on_its_way(CAL);
         r.app.plan_cal = Some(CAL.into());
-        r.app.busy = 1;
         r.app.on_close(None);
-        assert_eq!((after(r, 0), after(r, 90), after(r, 900)), (Closed::Wait, Closed::Wait, Closed::Exit));
-        r.app.tx.send(Msg::PlanAdded { cal: CAL.into(), added: vec![], removed: vec![], result }).unwrap();
-        after(r, 91)
+        assert_eq!((after(r, 0), after(r, 90)), (Closed::Wait, Closed::Wait));
+        say.send(Msg::PlanAdded { cal: CAL.into(), added: vec![], removed: vec![], result }).unwrap();
+        loop {
+            match after(r, 91) {
+                Closed::Wait => std::thread::sleep(StdDuration::from_millis(2)),
+                x => return x,
+            }
+        }
     };
     assert_eq!(send(&mut r, Ok(())), Closed::Exit);
     // it didn't get there: say so, once
@@ -920,6 +999,10 @@ fn closing_waits_for_what_is_on_its_way() {
     assert!(r.has("Couldn't add the plan: no internet connection"));
     r.app.on_close(None);
     assert_eq!(after(&mut r, 0), Closed::Exit);
+    // (not forever)
+    let _say = r.on_its_way(CAL);
+    assert_eq!(after(&mut r, 900), Closed::Exit);
+    assert_eq!(r.app.changes.count(), 0);
 }
 
 #[test]
@@ -929,19 +1012,26 @@ fn a_sync_in_the_middle_of_adding() {
     let all = planned(&r);
     assert_eq!(all.len(), 4);
     // Google doesn't have all of it yet
+    let say = r.on_its_way(CAL);
     r.app.plan_cal = Some(CAL.into());
-    let sync = |r: &mut Rig| {
+    let sync = |r: &mut Rig, mark| {
         let (generation, months) = (r.app.generation, vec![ym_of(today())]);
-        r.app.tx.send(Msg::Events { cal_id: CAL.into(), months, generation, result: Ok(vec![]) }).unwrap();
+        r.app.tx.send(Msg::Events { cal_id: CAL.into(), months, generation, mark, result: Ok(vec![]) }).unwrap();
         r.frames(2);
     };
-    sync(&mut r);
+    let before = r.app.changes.mark(CAL);
+    sync(&mut r, before);
     assert_eq!(planned(&r), all);
     // and now it's done
     let ids = r.app.buckets.values().flatten().filter(|e| e.planned).map(|e| e.id.clone()).collect();
-    r.app.on_plan_added(CAL.into(), ids, vec![], Ok(()));
+    say.send(Msg::PlanAdded { cal: CAL.into(), added: ids, removed: vec![], result: Ok(()) }).unwrap();
+    r.arrived();
     assert!(r.app.plan_cal.is_none());
-    sync(&mut r);
+    // (this was read before it was)
+    sync(&mut r, before);
+    assert_eq!(planned(&r), all);
+    let now = r.app.changes.mark(CAL);
+    sync(&mut r, now);
     assert!(planned(&r).is_empty());
 }
 
@@ -1515,6 +1605,7 @@ fn monkey(seed: u64, steps: usize) {
     crate::planner::SEED.set(Some(seed));
     let (w, h) = [(1250.0, 820.0), (1600.0, 950.0), (760.0, 600.0)][next(3)];
     let mut r = Rig::new(w, h, next(2) == 0);
+    r.pace = [1.0 / 60.0, 1.0 / 20.0][seed as usize % 2];
     let days = 1 + next(9) as u32;
     // (few things to do, or a lot)
     let cfg = if next(3) == 0 { PlanSettings::default() } else { PlanSettings { day_start: 330, day_end: 1260, max_day: 480, acts: sample_acts(), ..Default::default() } };
@@ -1588,6 +1679,7 @@ fn monkey(seed: u64, steps: usize) {
         };
         r.frames(2);
         log.push(what);
+        r.rest(&format!("seed {seed}, step {step}, after: {:#?}", &log[log.len().saturating_sub(5)..]));
         if !is_open(&r) {
             log.push("(opened again)".into());
             (r.app.modal, r.app.popup, r.app.editor, r.app.quick) = (None, None, None, None);
